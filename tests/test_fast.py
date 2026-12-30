@@ -112,9 +112,14 @@ class InstallerTestCase(unittest.TestCase):
         )
 
     def run_main(self, *args):
-        """Run main() in this process, so that a test can replace its parts"""
+        """Run main() in this process, so that a test can replace its parts.
+
+        A real hand-over would replace the process of the tests.
+        """
         stdout, stderr = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        with mock.patch.object(installer, "start_again"), contextlib.redirect_stdout(
+            stdout
+        ), contextlib.redirect_stderr(stderr):
             code = installer.main(list(args))
         return code, stdout.getvalue(), stderr.getvalue()
 
@@ -461,6 +466,322 @@ class FailureTest(InstallerTestCase):
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(stdout)["error"]["code"], "internal")
         self.assertNotIn("Traceback", stderr)
+
+
+def python_info(version=(3, 12, 1), **changes):
+    """What probe_python() returns for a good Python"""
+    info = {
+        "version": list(version),
+        "bits": 64,
+        "platform": "linux-x86_64",
+        "executable": "/py/%d.%d/bin/python3" % tuple(version[:2]),
+        "prefix": "/py/%d.%d" % tuple(version[:2]),
+        "base_prefix": "/py/%d.%d" % tuple(version[:2]),
+        "conda": False,
+        "venv": True,
+    }
+    info.update(changes)
+    return info
+
+
+class PythonProbeTest(InstallerTestCase):
+    def test_running_python(self):
+        info = installer.probe_python(sys.executable)
+        self.assertEqual(info["version"], list(sys.version_info[:3]))
+        self.assertEqual(info["prefix"], info["base_prefix"])
+        self.assertTrue(info["venv"])
+
+    def test_environment_gives_the_python_outside(self):
+        self.create_penv()
+        info = installer.probe_python(self.python_exe)
+        self.assertEqual(info["version"], list(sys.version_info[:3]))
+        self.assertEqual(info["prefix"], info["base_prefix"])
+        self.assertFalse(info["executable"].startswith(self.home))
+
+    def test_environment_inside_an_environment(self):
+        self.create_penv()
+        inner = os.path.join(self.home, "inner")
+        subprocess.check_call([self.python_exe, "-m", "venv", "--without-pip", inner])
+        info = installer.probe_python(os.path.join(inner, BIN, "python" + EXE))
+        self.assertFalse(info["executable"].startswith(self.home))
+
+    def test_not_a_python(self):
+        text_file = os.path.join(self.home, "python3")
+        with open(text_file, "w") as fp:
+            fp.write("no program")
+        os.chmod(text_file, 0o755)
+        for path in ("", self.home, text_file, os.path.join(self.home, "nothing")):
+            with self.subTest(path=path):
+                self.assertIsNone(installer.probe_python(path))
+
+    def test_variables_of_another_python_do_not_disturb(self):
+        os.environ["PYTHONHOME"] = self.home
+        self.assertIsNotNone(installer.probe_python(sys.executable))
+
+    def test_unsuitable(self):
+        self.assertIsNone(installer.why_unsuitable(python_info((3, 9, 0))))
+        self.assertIsNone(installer.why_unsuitable(python_info((3, 20, 0))))
+        self.assertIsNone(installer.why_unsuitable(python_info((4, 0, 0))))
+        for info, text in (
+            (python_info((3, 8, 20)), "3.8.20"),
+            (python_info((2, 7, 18)), "2.7.18"),
+            (python_info(conda=True), "Conda"),
+            (python_info(platform="mingw_x86_64_ucrt_gnu"), "MSYS2"),
+            (python_info(platform="msys-3.5-x86_64"), "MSYS2"),
+            (python_info(platform="cygwin-3.5-x86_64"), "Cygwin"),
+            (python_info(platform="win32", bits=32), "32-bit"),
+            (python_info(venv=False), "venv"),
+        ):
+            with self.subTest(info=info):
+                self.assertIn(text, installer.why_unsuitable(info))
+        # Raspberry Pi OS has a 32-bit variant
+        self.assertIsNone(
+            installer.why_unsuitable(python_info(platform="linux-armv7l", bits=32))
+        )
+
+
+class PythonSearchTest(InstallerTestCase):
+    def setUp(self):
+        super().setUp()
+        self.pythons = {}
+        self.probed = []
+        patcher = mock.patch.object(installer, "probe_python", side_effect=self.probe)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # The stub of Apple in /usr/bin has its own test
+        os.environ["PATH"] = ""
+
+    def probe(self, path):
+        self.probed.append(path)
+        return self.pythons.get(path)
+
+    def add(self, folder, name, info):
+        """Put a program into a folder of PATH"""
+        folder = os.path.join(self.home, folder)
+        if not os.path.isdir(folder):
+            os.mkdir(folder)
+            os.environ["PATH"] += os.pathsep + folder
+        path = os.path.join(folder, name + EXE)
+        with open(path, "w"):
+            pass
+        self.pythons[path] = info
+        return path
+
+    def choose(self, running, wished=None):
+        self.pythons[sys.executable] = running
+        return installer.choose_python(wished)
+
+    def assert_no_python(self, texts, running, wished=None):
+        with self.assertRaises(installer.InstallerError) as context:
+            self.choose(running, wished)
+        self.assertEqual(context.exception.code, "python")
+        for text in texts:
+            self.assertIn(text, context.exception.message)
+        self.assertIn("3.9", context.exception.hint)
+        self.assertIn("--python", context.exception.hint)
+
+    def test_the_running_python_wins_over_a_newer_one(self):
+        self.add("a", "python3.14", python_info((3, 14, 0)))
+        self.assertEqual(self.choose(python_info((3, 9, 6)))["version"], [3, 9, 6])
+        self.assertEqual(self.probed, [sys.executable])
+
+    def test_the_wished_python_wins(self):
+        path = self.add("a", "python3.10", python_info((3, 10, 1)))
+        chosen = self.choose(python_info((3, 14, 0)), path)
+        self.assertEqual(chosen["version"], [3, 10, 1])
+
+    def test_an_unsuitable_wished_python_is_not_replaced(self):
+        path = self.add("a", "python3", python_info((3, 8, 1)))
+        self.assert_no_python([path, "3.8.1"], python_info(), path)
+        self.assert_no_python(["/no/python"], python_info(), "/no/python")
+
+    def test_the_newest_in_path(self):
+        self.add("a", "python", python_info((2, 7, 18)))
+        self.add("a", "python3", python_info((3, 6, 8)))
+        self.add("a", "python3.9", python_info((3, 9, 1)))
+        self.add("b", "python3.14", python_info((3, 14, 2)))
+        self.add("b", "python3.15", python_info((3, 15, 0), conda=True))
+        self.add("c", "python3.10", python_info((3, 10, 1)))
+        for running in (
+            python_info((3, 6, 8)),
+            python_info((3, 14, 0), conda=True),
+            None,
+        ):
+            with self.subTest(running=running):
+                self.assertEqual(self.choose(running)["version"], [3, 14, 2])
+
+    def test_the_first_of_two_equal_versions(self):
+        first = self.add("a", "python3", python_info((3, 12, 1), executable="first"))
+        self.add("b", "python3", python_info((3, 12, 1), executable="second"))
+        self.assertTrue(first)
+        self.assertEqual(self.choose(None)["executable"], "first")
+
+    def test_names(self):
+        good = {
+            self.add("a", name, None)
+            for name in ("python", "python3", "python3.9", "python3.123")
+        }
+        for name in ("python2", "python3-config", "python3.9-config", "pythonw", "py"):
+            self.add("a", name, None)
+        self.assert_no_python([], None)
+        self.assertEqual(set(self.probed) - {sys.executable}, good)
+
+    def test_folders_that_are_not_absolute(self):
+        os.mkdir(os.path.join(self.home, "rel"))
+        self.add("rel", "python3", python_info())
+        old = os.getcwd()
+        self.addCleanup(os.chdir, old)
+        os.chdir(self.home)
+        with open("python3" + EXE, "w"):
+            pass
+        os.environ["PATH"] = os.pathsep.join(["rel", ".", "", "/no/such/folder"])
+        self.assert_no_python([], None)
+        self.assertEqual(self.probed, [sys.executable])
+
+    @unittest.skipIf(os.name == "nt", "links need more rights on Windows")
+    def test_links_to_the_same_python_are_probed_once(self):
+        path = self.add("a", "python3.12", python_info())
+        for name in ("python", "python3"):
+            link = os.path.join(os.path.dirname(path), name)
+            os.symlink(path, link)
+            self.pythons[link] = python_info()
+        self.choose(None)
+        self.assertEqual(len(self.probed), 2)
+
+    def test_nothing_suitable(self):
+        self.add("a", "python3.8", python_info((3, 8, 1)))
+        self.assert_no_python(["3.9", "3.6.8"], python_info((3, 6, 8)))
+        self.assert_no_python(["Conda"], python_info(conda=True))
+
+    def test_stub_of_apple_opens_no_window(self):
+        with mock.patch.object(installer.sys, "platform", "darwin"):
+            with mock.patch.object(installer.subprocess, "call", return_value=2):
+                self.assertTrue(installer.is_apple_stub("/usr/bin/python3"))
+                self.assertFalse(installer.is_apple_stub("/usr/local/bin/python3"))
+            with mock.patch.object(installer.subprocess, "call", return_value=0):
+                self.assertFalse(installer.is_apple_stub("/usr/bin/python3"))
+        with mock.patch.object(installer.sys, "platform", "linux"):
+            self.assertFalse(installer.is_apple_stub("/usr/bin/python3"))
+
+
+class HandOverTest(InstallerTestCase):
+    """Real processes: a Python inside an environment hands over to the one outside"""
+
+    def setUp(self):
+        super().setUp()
+        self.create_penv()
+        # A copy that tells what arrives at the installation
+        self.script = os.path.join(self.home, "J\u00f6rg's files", "get-platformio.py")
+        os.mkdir(os.path.dirname(self.script))
+        with open(SCRIPT) as fp:
+            source = fp.read()
+        with open(self.script, "w") as fp:
+            fp.write(
+                source.replace(
+                    'if __name__ == "__main__":',
+                    "def replace_penv(core_dir, args):\n"
+                    "    seen = dict(vars(args), exe=sys.executable, core=core_dir)\n"
+                    "    seen['pid'] = os.getpid()\n"
+                    "    print(json.dumps(seen))\n"
+                    "    sys.exit(7)\n\n\n"
+                    'if __name__ == "__main__":',
+                )
+            )
+
+    def start(self, python, *args, **env):
+        return subprocess.run(
+            [python, self.script] + list(args),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            env=dict(self.env, **env),
+            cwd=self.home,
+        )
+
+    def test_options_and_exit_code(self):
+        result = self.start(
+            self.python_exe, "upgrade", "--core-version", "7.0.0rc1", "--json"
+        )
+        self.assertEqual(result.returncode, 7, result.stderr)
+        seen = json.loads(result.stdout)
+        self.assertFalse(seen["exe"].startswith(self.home), seen["exe"])
+        self.assertEqual(seen["core"], self.core_dir)
+        self.assertEqual(
+            (seen["command"], seen["core_version"], seen["json"], seen["verbose"]),
+            ("upgrade", "7.0.0rc1", True, False),
+        )
+        # The user did not ask for a certain Python
+        self.assertIsNone(seen["python"])
+
+    def test_without_a_replaced_process_as_on_windows(self):
+        with mock.patch.object(installer, "IS_WINDOWS", True):
+            with self.assertRaises(SystemExit) as context:
+                installer.start_again(
+                    [sys.executable, "-c", "raise SystemExit(7)"], self.env
+                )
+        self.assertEqual(context.exception.code, 7)
+
+    @unittest.skipIf(
+        installer.why_unsuitable(installer.probe_python(sys.executable)),
+        "the Python that runs the tests is not suitable for Core",
+    )
+    def test_wished_python(self):
+        result = self.start(sys.executable, "upgrade", "--python", self.python_exe)
+        self.assertEqual(result.returncode, 7, result.stderr)
+        seen = json.loads(result.stdout)
+        self.assertEqual(seen["python"], self.python_exe)
+        self.assertFalse(seen["exe"].startswith(self.home), seen["exe"])
+
+    def test_same_python_does_not_start_again(self):
+        with mock.patch.object(installer, "start_again") as start_again:
+            info = installer.probe_python(sys.executable)
+            installer.hand_over(info, [])
+            start_again.assert_not_called()
+            installer.hand_over(python_info(), [])
+            start_again.assert_called_once()
+
+    def test_variables_of_the_old_python_stay_behind(self):
+        result = self.start(self.python_exe, "upgrade", PYTHONPATH=self.home)
+        self.assertEqual(result.returncode, 7, result.stderr)
+        with open(os.path.join(self.home, "argparse.py"), "w") as fp:
+            fp.write("raise SystemExit('wrong code')\n")
+        with mock.patch.object(installer, "start_again") as start_again:
+            os.environ["PYTHONPATH"] = os.environ["PYTHONHOME"] = self.home
+            installer.hand_over(python_info(), [])
+        env = start_again.call_args[0][1]
+        self.assertNotIn("PYTHONPATH", env)
+        self.assertNotIn("PYTHONHOME", env)
+
+    def test_healthy_core_needs_no_other_python(self):
+        with mock.patch.object(installer, "choose_python") as choose_python:
+            code, stdout, _ = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertIn("is ready", stdout)
+        choose_python.assert_not_called()
+
+    def test_without_a_file(self):
+        """python -c "$(curl ...)" works, but cannot start the file again"""
+        with open(SCRIPT) as fp:
+            source = fp.read()
+        result = subprocess.run(
+            [self.python_exe, "-c", source, "upgrade"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            env=self.env,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("(python)", result.stderr)
+        self.assertIn("save get-platformio.py", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_error_after_a_wrong_python(self):
+        result = self.start(sys.executable, "--python", "/no/python", "--json")
+        self.assertEqual(result.returncode, 1)
+        state = json.loads(result.stdout)
+        self.assertEqual(state["error"]["code"], "python")
+        self.assertEqual(state["status"], "ready")
 
 
 class OutputTest(InstallerTestCase):

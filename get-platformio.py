@@ -31,6 +31,7 @@ import subprocess
 import sys
 
 VERSION = "2.0.0"
+CORE_PYTHON = (3, 9)  # the oldest Python for Core; this file also runs on 3.6
 IS_WINDOWS = os.name == "nt"
 HELP_URL = "https://go.piolabs.com/install/"
 
@@ -71,6 +72,20 @@ OLD_USAGE_ANSWER = (
 STATE_CODE = (
     "import json, platform, platformio;"
     "print(json.dumps([platformio.__version__, platform.python_version()]))"
+)
+
+# Runs with any Python that the search finds
+PROBE_CODE = (
+    "import json, os, struct, sys, sysconfig; from importlib.util import find_spec;"
+    "print(json.dumps({"
+    "'version': sys.version_info[:3],"
+    "'bits': struct.calcsize('P') * 8,"
+    "'platform': sysconfig.get_platform(),"
+    "'executable': sys.executable,"
+    "'prefix': sys.prefix,"
+    "'base_prefix': sys.base_prefix,"
+    "'conda': os.path.isdir(os.path.join(sys.base_prefix, 'conda-meta')),"
+    "'venv': find_spec('venv') is not None}))"
 )
 
 
@@ -163,18 +178,18 @@ def get_program(penv_dir, name):
     return os.path.join(get_bin_dir(penv_dir), name + (".exe" if IS_WINDOWS else ""))
 
 
-# State of Core
+# Python
 
 
-def run_in_penv(penv_dir, *args):
-    """Return the output of the Python in penv, or None when it fails.
+def run_python(python_exe, *args):
+    """Return the output of a Python, or None when it fails.
 
     -I keeps away the code in the working folder and in PYTHONPATH, -B writes no
     files with byte code.
     """
     try:
         return subprocess.run(
-            [get_program(penv_dir, "python"), "-I", "-B"] + list(args),
+            [python_exe, "-I", "-B"] + list(args),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -185,8 +200,157 @@ def run_in_penv(penv_dir, *args):
         return None
 
 
+def probe_python(python_exe):
+    """Describe a Python, or return None when it does not start.
+
+    For a Python inside a virtual environment, describe the one outside: the
+    environment can be the one that the installer is going to replace.
+    """
+    for _ in range(5):  # an environment can be made from another environment
+        try:
+            info = json.loads(run_python(python_exe, "-c", PROBE_CODE) or "null")
+        except ValueError:
+            return None
+        if info is None or info["prefix"] == info["base_prefix"]:
+            return info
+        python_exe = find_base_python(info)
+    return None
+
+
+def find_base_python(info):
+    # sys._base_executable is wrong before Python 3.11, so read the configuration
+    home = ""
+    try:
+        with open(os.path.join(info["prefix"], "pyvenv.cfg"), encoding="utf-8") as fp:
+            for line in fp:
+                key, _, value = line.partition("=")
+                if key.strip().lower() == "home":
+                    home = value.strip()
+    except (OSError, ValueError):
+        pass
+    names = ["python%d.%d" % tuple(info["version"][:2]), "python3", "python"]
+    for name in ["python.exe"] if IS_WINDOWS else names:
+        if home and os.path.isfile(os.path.join(home, name)):
+            return os.path.join(home, name)
+    return ""
+
+
+def why_unsuitable(info):
+    """Say why Core cannot use this Python, or return None when it can"""
+    if tuple(info["version"][:2]) < CORE_PYTHON:
+        return "is Python %d.%d.%d" % tuple(info["version"])
+    if info["conda"]:
+        return "belongs to Conda"
+    if info["platform"].startswith(("mingw", "msys")):
+        return "belongs to MSYS2"
+    if info["platform"].startswith("cygwin"):
+        return "belongs to Cygwin"
+    if info["platform"].startswith("win") and info["bits"] == 32:
+        return "is a 32-bit Python"
+    if not info["venv"]:
+        return "has no module venv"
+    return None
+
+
+def is_apple_stub(path):
+    """Without the Command Line Tools, this program only opens a window"""
+    return (
+        sys.platform == "darwin"
+        and path == "/usr/bin/python3"
+        and subprocess.call(
+            ["/usr/bin/xcode-select", "-p"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        != 0
+    )
+
+
+def search_python():
+    """Return the newest suitable Python in PATH, or None"""
+    seen = set()
+    found = []
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        if not os.path.isabs(folder) or not os.path.isdir(folder):
+            continue
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(folder, name)
+            if (
+                not re.match(r"python(3(\.\d+)?)?(\.exe)?\Z", name)
+                or os.path.realpath(path) in seen
+                or is_apple_stub(path)
+            ):
+                continue
+            seen.add(os.path.realpath(path))
+            info = probe_python(path)
+            if info and not why_unsuitable(info):
+                found.append(info)
+    # max() returns the first one of equal versions, as PATH does
+    return max(found, key=lambda info: info["version"]) if found else None
+
+
+def choose_python(wished):
+    """Return the Python for Core: the wished, the running, or the newest in PATH"""
+    hint = (
+        "install Python %d.%d or later from https://www.python.org/downloads/, "
+        "or name one with --python PATH." % CORE_PYTHON
+    )
+    path = wished or sys.executable
+    info = probe_python(path)
+    reason = why_unsuitable(info) if info else "does not start"
+    if reason is None:
+        return info
+    if wished:
+        raise InstallerError("python", "%s %s" % (wished, reason), hint)
+    info = search_python()
+    if info is None:
+        needs = "PlatformIO Core needs Python %d.%d or later" % CORE_PYTHON
+        raise InstallerError("python", "%s; %s %s" % (needs, path, reason), hint)
+    return info
+
+
+def hand_over(info, argv):
+    """Continue with the chosen Python. Return only when it is the running one."""
+    if sys.prefix == sys.base_prefix and os.path.realpath(
+        sys.base_prefix
+    ) == os.path.realpath(info["base_prefix"]):
+        return
+    if "__file__" not in globals():
+        raise InstallerError(
+            "python",
+            "cannot start %s without a file" % info["executable"],
+            "save get-platformio.py as a file, then run this file.",
+        )
+    env = dict(os.environ)
+    for name in ("PYTHONHOME", "PYTHONPATH"):  # they belong to the running Python
+        env.pop(name, None)
+    start_again([info["executable"], os.path.abspath(__file__)] + argv, env)
+
+
+def start_again(command, env):
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if not IS_WINDOWS:
+        os.execve(command[0], command, env)
+    # On Windows, the caller of this process would not wait for a replacement
+    process = subprocess.Popen(command, env=env)
+    while True:
+        try:
+            sys.exit(process.wait())
+        except KeyboardInterrupt:
+            pass  # the second process gets it too, and answers
+
+
+# State of Core
+
+
 def core_starts(penv_dir):
-    return run_in_penv(penv_dir, "-m", "platformio", "--version") is not None
+    python_exe = get_program(penv_dir, "python")
+    return run_python(python_exe, "-m", "platformio", "--version") is not None
 
 
 def is_finished(penv_dir):
@@ -225,7 +389,7 @@ def read_state(core_dir, start_core):
         return state
     if not is_finished(penv_dir):
         return state
-    output = run_in_penv(penv_dir, "-c", STATE_CODE)
+    output = run_python(python_exe, "-c", STATE_CODE)
     if output is None or (start_core and not core_starts(penv_dir)):
         return state
     try:
@@ -256,7 +420,7 @@ def show_status(core_dir):
     ]
 
 
-def make_ready(core_dir, args):
+def make_ready(core_dir, args, argv):
     state = read_state(core_dir, start_core=True)
     if (
         args.command == "install"
@@ -265,6 +429,7 @@ def make_ready(core_dir, args):
         and args.core_version is None
     ):
         return state, [ready_line(state), "To upgrade: get-platformio.py upgrade"]
+    hand_over(choose_python(args.python), argv)
     replace_penv(core_dir, args)
     state = read_state(core_dir, start_core=True)
     pio = get_program(state["penv_dir"], "pio")
@@ -301,22 +466,22 @@ def describe_failure(state):
     return "PlatformIO Core does not work."
 
 
-def run_command(core_dir, args):
+def run_command(core_dir, args, argv):
     """Return the state, the lines for the user and the exit code"""
     try:
         if args.command == "status":
             state, lines = show_status(core_dir)
             ready = state["status"] == "ready"
             return state, lines, EXIT_READY if ready else EXIT_NOT_READY
-        state, lines = make_ready(core_dir, args)
+        state, lines = make_ready(core_dir, args, argv)
         return state, lines, EXIT_READY
     except InstallerError as exc:
         error = exc
     except KeyboardInterrupt:
-        error = InstallerError("cancelled", "stopped by the user", "Run it again.")
+        error = InstallerError("cancelled", "stopped by the user", "run it again.")
     except Exception as exc:  # pylint: disable=broad-except
         error = InstallerError(
-            "internal", "%s: %s" % (type(exc).__name__, exc), "Open the help page."
+            "internal", "%s: %s" % (type(exc).__name__, exc), "open the help page."
         )
     state = read_state(core_dir, start_core=True)
     state["error"] = {
@@ -334,7 +499,7 @@ def run_command(core_dir, args):
 
 def main(argv):
     args = parse_args(argv)
-    state, lines, exit_code = run_command(get_core_dir(), args)
+    state, lines, exit_code = run_command(get_core_dir(), args, argv)
     if args.json:
         lines = [json.dumps(state)]
     for line in lines:
