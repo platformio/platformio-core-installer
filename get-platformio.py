@@ -24,15 +24,30 @@ readable for Python 3.6.
 """
 
 import argparse
+import base64
+import configparser
+import contextlib
+import hashlib
+import html
 import json
 import os
+import platform
 import re
+import shutil
+import signal
+import ssl
+import stat
 import subprocess
 import sys
+import time
+import urllib.parse
+import urllib.request
 
 VERSION = "2.0.0"
 CORE_PYTHON = (3, 9)  # the oldest Python for Core; this file also runs on 3.6
 IS_WINDOWS = os.name == "nt"
+LOCK_TIMEOUT = 10 * 60
+DEVELOP_URL = "https://github.com/platformio/platformio-core/archive/develop.zip"
 HELP_URL = "https://go.piolabs.com/install/"
 
 EXIT_READY = 0
@@ -85,7 +100,8 @@ PROBE_CODE = (
     "'prefix': sys.prefix,"
     "'base_prefix': sys.base_prefix,"
     "'conda': os.path.isdir(os.path.join(sys.base_prefix, 'conda-meta')),"
-    "'venv': find_spec('venv') is not None}))"
+    "'venv': find_spec('venv') is not None,"
+    "'ensurepip': find_spec('ensurepip') is not None}))"
 )
 
 
@@ -313,11 +329,17 @@ def choose_python(wished):
     return info
 
 
+def is_same_python(first, second):
+    # On Linux, all versions can live in one folder, /usr
+    return first["version"] == second["version"] and os.path.realpath(
+        first["base_prefix"]
+    ) == os.path.realpath(second["base_prefix"])
+
+
 def hand_over(info, argv):
     """Continue with the chosen Python. Return only when it is the running one."""
-    if sys.prefix == sys.base_prefix and os.path.realpath(
-        sys.base_prefix
-    ) == os.path.realpath(info["base_prefix"]):
+    running = {"version": list(sys.version_info[:3]), "base_prefix": sys.base_prefix}
+    if sys.prefix == sys.base_prefix and is_same_python(info, running):
         return
     if "__file__" not in globals():
         raise InstallerError(
@@ -421,25 +443,393 @@ def show_status(core_dir):
 
 
 def make_ready(core_dir, args, argv):
+    if os.path.lexists(get_penv_dir(core_dir) + ".old"):
+        # Needs no suitable Python, so do it before the search for one
+        with lock_core_dir(core_dir):
+            recover(core_dir)
     state = read_state(core_dir, start_core=True)
-    if (
-        args.command == "install"
-        and state["status"] == "ready"
-        and args.python is None
-        and args.core_version is None
-    ):
-        return state, [ready_line(state), "To upgrade: get-platformio.py upgrade"]
-    hand_over(choose_python(args.python), argv)
-    replace_penv(core_dir, args)
+    nothing_wished = args.python is None and args.core_version is None
+    if args.command == "install" and state["status"] == "ready" and nothing_wished:
+        return state, ready_lines(state)
+
+    info = choose_python(args.python)
+    hand_over(info, argv)
+    with lock_core_dir(core_dir) as lock:
+        # Another installer could work while this one was waiting
+        recover(core_dir)
+        state = read_state(core_dir, start_core=True)
+        if args.command == "install" and is_as_wished(state, args, info):
+            return state, ready_lines(state)
+        replace_penv(core_dir, args, info, lock)
     state = read_state(core_dir, start_core=True)
     pio = get_program(state["penv_dir"], "pio")
     return state, [ready_line(state), "Run it with: " + pio]
 
 
-def replace_penv(core_dir, args):
-    raise InstallerError(
-        "internal", "this version cannot install PlatformIO Core yet", "Wait for it."
+def is_as_wished(state, args, info):
+    if state["status"] != "ready" or args.core_version == "dev":
+        return False
+    if args.core_version and version_key(args.core_version) != version_key(
+        state["core_version"]
+    ):
+        return False
+    present = probe_python(state["python_exe"]) if args.python else info
+    return present is not None and is_same_python(present, info)
+
+
+def version_key(version):
+    """Make 7.0 and 7.0.0 equal, also 7.0rc1 and 7.0.0rc1"""
+    release = re.match(r"[\d.]*\d", version).group()
+    numbers = [int(number) for number in release.split(".")]
+    while numbers and numbers[-1] == 0:
+        numbers.pop()
+    return numbers, version[len(release) :]
+
+
+# Replacement of penv
+#
+# The present environment moves to penv.old and comes back after any failure.
+# state.json is written last: a penv without it is not finished.
+
+
+@contextlib.contextmanager
+def lock_core_dir(core_dir):
+    """Let only one installer work. The system frees the lock with the process."""
+    os.makedirs(core_dir, exist_ok=True)
+    with open(os.path.join(core_dir, ".installer.lock"), "a") as lock:
+        end = time.monotonic() + LOCK_TIMEOUT
+        if not try_lock(lock):
+            say("Waiting for another installer ...", sys.stderr)
+            while not try_lock(lock):
+                if time.monotonic() > end:
+                    raise InstallerError(
+                        "busy",
+                        "another installer is still working",
+                        "wait until it is done, then run this command again.",
+                    )
+                time.sleep(0.5)
+        yield lock
+
+
+def try_lock(lock):
+    # pylint: disable=import-outside-toplevel,import-error
+    try:
+        if IS_WINDOWS:
+            import msvcrt
+
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError):
+        return False
+    except OSError as exc:
+        # Some network disks have no locks. Without one, work as a single installer.
+        say("Cannot lock the folder: %s" % exc, sys.stderr)
+    return True
+
+
+def recover(core_dir):
+    """Finish what an interrupted run left behind"""
+    penv_dir = get_penv_dir(core_dir)
+    old_dir = penv_dir + ".old"
+    if not os.path.lexists(old_dir):
+        return
+    if is_finished(penv_dir) and core_starts(penv_dir):
+        remove_old(old_dir)
+    else:
+        bring_back(penv_dir, old_dir)
+
+
+def replace_penv(core_dir, args, info, lock):
+    penv_dir = get_penv_dir(core_dir)
+    old_dir = penv_dir + ".old"
+    is_first = not os.path.lexists(penv_dir)
+    if not is_first:
+        # When this fails, nothing has changed, and penv.old is only a leftover
+        rename(penv_dir, old_dir)
+    try:
+        say(
+            "Creating the environment with Python %d.%d ..."
+            % tuple(info["version"][:2]),
+            sys.stderr,
+        )
+        create_penv(penv_dir, info, lock)
+        say("Installing PlatformIO Core ...", sys.stderr)
+        install_core(penv_dir, args.core_version, lock)
+        if not core_starts(penv_dir):
+            raise InstallerError(
+                "core", "the new PlatformIO Core does not start", "open the help page."
+            )
+        write_state_file(penv_dir, info)
+    except BaseException:  # also Ctrl+C
+        if is_first:
+            with no_interruption():
+                remove_tree(penv_dir)
+        else:
+            bring_back(penv_dir, old_dir)
+        raise
+    remove_old(old_dir)
+
+
+def bring_back(penv_dir, old_dir):
+    with no_interruption():
+        # First of all, mark the new environment as not finished
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(penv_dir, "state.json"))
+        remove_tree(penv_dir)
+        rename(old_dir, penv_dir)
+
+
+def remove_old(old_dir):
+    # A failure is no error: the next run tries it again
+    with no_interruption(), contextlib.suppress(OSError):
+        remove_tree(old_dir)
+
+
+def rename(source, target):
+    # On Windows, antivirus programs hold files for a moment
+    for _ in range(10 if IS_WINDOWS else 0):
+        try:
+            return os.rename(source, target)
+        except OSError:
+            time.sleep(0.5)
+    return os.rename(source, target)
+
+
+def remove_tree(path):
+    if os.path.islink(path):
+        os.remove(path)
+    if not os.path.lexists(path):
+        return
+    try:
+        shutil.rmtree(path)
+    except OSError:
+        # Something has no right to write: give it, but not through links
+        for root, dirs, files in os.walk(path):
+            os.chmod(root, stat.S_IRWXU)
+            for name in dirs + files:
+                name = os.path.join(root, name)
+                if not os.path.islink(name):
+                    os.chmod(name, stat.S_IRWXU)
+        shutil.rmtree(path)
+
+
+def write_state_file(penv_dir, info):
+    """Installer 1.2.2 needs these fields. Without them it deletes the environment."""
+    state = {
+        "created_on": int(time.time()),
+        "python": {
+            "path": get_program(penv_dir, "python"),
+            "version": "%d.%d.%d" % tuple(info["version"]),
+        },
+        "installer_version": VERSION,
+        "platform": {"platform": platform.platform(), "release": platform.release()},
+    }
+    with open(os.path.join(penv_dir, "state.json"), "w", encoding="utf-8") as fp:
+        json.dump(state, fp)
+
+
+STOP_SIGNALS = [
+    getattr(signal, name)
+    for name in ("SIGINT", "SIGTERM", "SIGHUP")
+    if hasattr(signal, name)
+]
+
+
+def stop_like_ctrl_c():
+    """Give the installer time to bring the old Core back when it is stopped"""
+
+    def stop(*_):
+        raise KeyboardInterrupt
+
+    for number in STOP_SIGNALS:
+        if signal.getsignal(number) == signal.SIG_DFL:
+            signal.signal(number, stop)
+
+
+@contextlib.contextmanager
+def no_interruption():
+    handlers = [(number, signal.getsignal(number)) for number in STOP_SIGNALS]
+    for number, _ in handlers:
+        signal.signal(number, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        for number, handler in handlers:
+            signal.signal(number, handler)
+
+
+# Installation
+
+
+def create_penv(penv_dir, info, lock):
+    command = [info["executable"], "-I", "-m", "venv", penv_dir]
+    if info["ensurepip"]:
+        run_step(command, lock)
+    else:
+        # Debian and Ubuntu have ensurepip in a package of its own
+        run_step(command + ["--without-pip"], lock)
+        install_pip(penv_dir, info, lock)
+    # Later, platforms install their packages with pip into this environment
+    with open(os.path.join(penv_dir, "pip.conf"), "w", encoding="utf-8") as fp:
+        fp.write("[global]\nuser = no\n")
+
+
+def install_core(penv_dir, version, lock):
+    run_step(pip_install(penv_dir, "pip") + [core_requirement(version)], lock)
+
+
+def core_requirement(version):
+    if version == "dev":
+        return DEVELOP_URL
+    return "platformio==" + version if version else "platformio"
+
+
+def pip_install(penv_dir, pip):
+    """The command of pip. The last two options win over the configuration of pip."""
+    python_exe = get_program(penv_dir, "python")
+    start = ["-m", pip] if pip == "pip" else [pip]
+    options = ["install", "--prefix", penv_dir, "--target="]
+    return [python_exe, "-I"] + start + options
+
+
+def run_step(command, lock):
+    """Run a program that changes penv"""
+    env = dict(os.environ)
+    for name in (
+        "PIP_PREFIX",
+        "PIP_ROOT",
+        "PIP_TARGET",
+        "PYTHONHOME",
+        "PYTHONPATH",
+    ):  # they would send the packages to another place
+        env.pop(name, None)
+    env.update(PIP_USER="0", PIP_NO_INPUT="1", PIP_DISABLE_PIP_VERSION_CHECK="1")
+    if env.get("PIP_RETRIES") == "0":
+        env["PIP_RETRIES"] = "1"  # without a retry, pip hides the cause of a failure
+    process = subprocess.run(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env=env,
+        # When the installer is killed, this program goes on and still has the lock
+        **({} if IS_WINDOWS else {"pass_fds": [lock.fileno()]}),
+        check=False,
     )
+    if process.returncode != 0:
+        lines = process.stdout.decode("utf-8", "replace").strip().splitlines()
+        raise InstallerError(
+            "internal", lines[-1] if lines else "no output", "open the help page."
+        )
+
+
+def install_pip(penv_dir, info, lock):
+    """Install the newest pip for this Python from the package index"""
+    index_url = read_pip_option("index-url") or "https://pypi.org/simple"
+    page_url = index_url.rstrip("/") + "/pip/"
+    found = find_pip(
+        fetch(page_url).decode("utf-8", "replace"), page_url, info["version"]
+    )
+    if not found:
+        raise InstallerError(
+            "package", "the package index does not offer pip", "check PIP_INDEX_URL."
+        )
+    url, sha256 = found
+    content = fetch(url)
+    if hashlib.sha256(content).hexdigest() != sha256:
+        raise InstallerError(
+            "network",
+            "the package index sent a damaged file",
+            "run this command again, or check the proxy or the mirror.",
+        )
+    wheel = os.path.join(penv_dir, urllib.parse.urlsplit(url).path.split("/")[-1])
+    with open(wheel, "wb") as fp:
+        fp.write(content)
+    # Python can start pip from its own package
+    command = pip_install(penv_dir, os.path.join(wheel, "pip"))
+    run_step(command + ["--no-index", wheel], lock)
+    os.remove(wheel)
+
+
+def find_pip(page, page_url, python_version):
+    """Return the address and the SHA-256 of the newest pip, or None"""
+    found = []
+    for attributes in re.findall(r"<a\s([^>]*)>", page):
+        values = {
+            name: html.unescape(value)
+            for name, value in re.findall(r'([\w-]+)\s*=\s*"([^"]*)"', attributes)
+        }
+        link = re.search(
+            r"/pip-(\d+(?:\.\d+)*)-[^/]*-none-any\.whl#sha256=(\w+)$",
+            values.get("href", ""),
+        )
+        needs = re.search(r">=\s*(\d+)\.(\d+)", values.get("data-requires-python", ""))
+        if (
+            link
+            and "data-yanked" not in values
+            and (not needs or [int(x) for x in needs.groups()] <= python_version[:2])
+        ):
+            version = [int(number) for number in link.group(1).split(".")]
+            url = urllib.parse.urljoin(page_url, values["href"].split("#")[0])
+            found.append((version, url, link.group(2)))
+    return max(found)[1:] if found else None
+
+
+def read_pip_option(name):
+    """Read a setting of pip while there is no pip yet, on Linux"""
+    value = os.environ.get("PIP_" + name.upper().replace("-", "_"))
+    if value:
+        return value
+    config_home = os.environ.get("XDG_CONFIG_HOME") or expand_home("~/.config")
+    for path in (
+        os.environ.get("PIP_CONFIG_FILE", ""),
+        os.path.join(config_home, "pip", "pip.conf"),
+        expand_home("~/.pip/pip.conf"),
+        "/etc/pip.conf",
+    ):
+        config = configparser.RawConfigParser()
+        try:
+            config.read(path, encoding="utf-8")
+        except (configparser.Error, ValueError):
+            continue
+        for section in ("install", "global"):
+            if config.has_option(section, name):
+                return config.get(section, name)
+    return None
+
+
+def fetch(url):
+    """Download a file with the proxy, the certificate and the login of pip"""
+    parts = urllib.parse.urlsplit(url)
+    address = parts._replace(netloc=parts.netloc.rpartition("@")[2])
+    request = urllib.request.Request(
+        address.geturl(), headers={"User-Agent": "get-platformio.py/" + VERSION}
+    )
+    if parts.username:
+        login = "%s:%s" % (parts.username, parts.password or "")
+        login = base64.b64encode(urllib.parse.unquote(login).encode()).decode()
+        request.add_unredirected_header("Authorization", "Basic " + login)
+    handlers = []
+    proxy = read_pip_option("proxy")
+    if proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    try:
+        cert = read_pip_option("cert")
+        if cert:
+            context = ssl.create_default_context(cafile=cert)
+            handlers.append(urllib.request.HTTPSHandler(context=context))
+        opener = urllib.request.build_opener(*handlers)
+        with opener.open(request, timeout=30) as response:
+            return response.read()
+    except OSError as exc:
+        raise InstallerError(
+            "network",
+            "cannot download from %s: %s" % (address.hostname, exc),
+            "check the internet connection.",
+        )
 
 
 # Output
@@ -453,6 +843,10 @@ def say(text, stream):
 
 def ready_line(state):
     return "PlatformIO Core %s is ready." % state["core_version"]
+
+
+def ready_lines(state):
+    return [ready_line(state), "To upgrade: get-platformio.py upgrade"]
 
 
 def describe_failure(state):
@@ -499,6 +893,7 @@ def run_command(core_dir, args, argv):
 
 def main(argv):
     args = parse_args(argv)
+    stop_like_ctrl_c()
     state, lines, exit_code = run_command(get_core_dir(), args, argv)
     if args.json:
         lines = [json.dumps(state)]

@@ -479,6 +479,7 @@ def python_info(version=(3, 12, 1), **changes):
         "base_prefix": "/py/%d.%d" % tuple(version[:2]),
         "conda": False,
         "venv": True,
+        "ensurepip": True,
     }
     info.update(changes)
     return info
@@ -679,7 +680,7 @@ class HandOverTest(InstallerTestCase):
             fp.write(
                 source.replace(
                     'if __name__ == "__main__":',
-                    "def replace_penv(core_dir, args):\n"
+                    "def replace_penv(core_dir, args, info, lock):\n"
                     "    seen = dict(vars(args), exe=sys.executable, core=core_dir)\n"
                     "    seen['pid'] = os.getpid()\n"
                     "    print(json.dumps(seen))\n"
@@ -741,6 +742,14 @@ class HandOverTest(InstallerTestCase):
             installer.hand_over(python_info(), [])
             start_again.assert_called_once()
 
+    def test_two_versions_in_the_same_folder(self):
+        """On many Linux systems, all versions of Python live in /usr"""
+        info = installer.probe_python(sys.executable)
+        info["version"] = [3, info["version"][1] + 1, 0]
+        with mock.patch.object(installer, "start_again") as start_again:
+            installer.hand_over(info, [])
+        start_again.assert_called_once()
+
     def test_variables_of_the_old_python_stay_behind(self):
         result = self.start(self.python_exe, "upgrade", PYTHONPATH=self.home)
         self.assertEqual(result.returncode, 7, result.stderr)
@@ -782,6 +791,96 @@ class HandOverTest(InstallerTestCase):
         state = json.loads(result.stdout)
         self.assertEqual(state["error"]["code"], "python")
         self.assertEqual(state["status"], "ready")
+
+
+class VersionTest(unittest.TestCase):
+    def test_same_version(self):
+        for first, second, same in (
+            ("7.0.0", "7.0.0", True),
+            ("7.0", "7.0.0", True),
+            ("7.0.0rc1", "7.0rc1", True),
+            ("6.1.19.post1", "6.1.19.post1", True),
+            ("7.0.0rc1", "7.0.0", False),
+            ("6.1.19.post1", "6.1.19", False),
+            ("6.1.1", "6.1.10", False),
+        ):
+            with self.subTest(first=first, second=second):
+                self.assertEqual(
+                    installer.version_key(first) == installer.version_key(second), same
+                )
+
+
+class PipTest(InstallerTestCase):
+    PAGE = """
+        <a href="../../files/pip-9.0.3-py2.py3-none-any.whl#sha256=aa"
+           data-requires-python="&gt;=2.6,!=3.0.*">pip-9.0.3-py2.py3-none-any.whl</a>
+        <a href="/files/pip-26.0.1-py3-none-any.whl#sha256=bb"
+           data-requires-python="&gt;=3.9">pip-26.0.1-py3-none-any.whl</a>
+        <a href="/files/pip-26.4b1-py3-none-any.whl#sha256=cc">beta</a>
+        <a href="/files/pip-26.3.1-py3-none-any.whl#sha256=dd"
+           data-requires-python="&gt;=3.10">pip-26.3.1-py3-none-any.whl</a>
+        <a href="/files/pip-26.4-py3-none-any.whl#sha256=ee" data-yanked="bad">y</a>
+        <a href="/files/pip-27.0.tar.gz#sha256=ff">source</a>
+    """
+
+    def test_newest_pip_for_a_python(self):
+        for version, name, digest in (
+            ([3, 9, 6], "pip-26.0.1", "bb"),
+            ([3, 10, 0], "pip-26.3.1", "dd"),
+            ([3, 8, 0], "pip-9.0.3", "aa"),
+        ):
+            with self.subTest(version=version):
+                url, sha256 = installer.find_pip(
+                    self.PAGE, "https://u:p@example.com/a/simple/pip/", version
+                )
+                self.assertIn(name, url)
+                self.assertTrue(url.startswith("https://u:p@example.com/"), url)
+                self.assertEqual(sha256, digest)
+        self.assertIsNone(installer.find_pip("<html>", "https://x/", [3, 9, 0]))
+
+    def test_options_of_pip(self):
+        config = os.path.join(self.home, "pip.conf")
+        with open(config, "w") as fp:
+            fp.write("[global]\nindex-url = https://a/simple\n[install]\ncert = c\n")
+        with mock.patch.dict(os.environ, {"PIP_CONFIG_FILE": config}):
+            os.environ.pop("PIP_INDEX_URL", None)
+            self.assertEqual(installer.read_pip_option("index-url"), "https://a/simple")
+            self.assertEqual(installer.read_pip_option("cert"), "c")
+            self.assertIsNone(installer.read_pip_option("proxy"))
+            os.environ["PIP_INDEX_URL"] = "https://b/simple"
+            self.assertEqual(installer.read_pip_option("index-url"), "https://b/simple")
+
+    def test_development_version(self):
+        self.assertEqual(installer.core_requirement(None), "platformio")
+        self.assertEqual(installer.core_requirement("7.0.0"), "platformio==7.0.0")
+        self.assertEqual(
+            installer.core_requirement("dev"),
+            "https://github.com/platformio/platformio-core/archive/develop.zip",
+        )
+
+
+class RemoveTreeTest(InstallerTestCase):
+    @unittest.skipIf(os.name == "nt", "links need more rights on Windows")
+    def test_links_and_files_without_the_right_to_write(self):
+        outside = os.path.join(self.home, "outside")
+        os.mkdir(outside)
+        with open(os.path.join(outside, "file"), "w"):
+            pass
+        os.chmod(os.path.join(outside, "file"), 0o444)
+        tree = os.path.join(self.home, "tree")
+        os.makedirs(os.path.join(tree, "locked"))
+        os.symlink(outside, os.path.join(tree, "locked", "folder"))
+        os.symlink(os.path.join(outside, "file"), os.path.join(tree, "locked", "file"))
+        os.chmod(os.path.join(tree, "locked"), 0o555)
+        installer.remove_tree(tree)
+        self.assertFalse(os.path.lexists(tree))
+        mode = os.stat(os.path.join(outside, "file")).st_mode & 0o777
+        self.assertEqual(mode, 0o444)
+        os.symlink(outside, tree)
+        installer.remove_tree(tree)
+        self.assertFalse(os.path.lexists(tree))
+        self.assertTrue(os.path.isfile(os.path.join(outside, "file")))
+        installer.remove_tree(tree)
 
 
 class OutputTest(InstallerTestCase):
