@@ -1,0 +1,183 @@
+name: CI
+
+# Computers with macOS are few, and their jobs can wait for hours. So a push uses one
+# of them. The other ones run every week, by hand, and for a release.
+on:
+  push:
+  pull_request:
+  workflow_call:
+    inputs:
+      full:
+        description: Also run the other jobs with macOS
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tests:
+    # A branch of this repository already runs with its push
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+    name: ${{ matrix.os }}, ${{ matrix.version || matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The Python of the system
+          - { os: ubuntu-22.04, python: /usr/bin/python3 }
+          - { os: ubuntu-24.04, python: /usr/bin/python3 }
+          - { os: ubuntu-26.04, python: /usr/bin/python3 }
+          - { os: ubuntu-24.04-arm, python: /usr/bin/python3 }
+          - { os: macos-26, python: /usr/bin/python3 }
+          # The Python of the runner
+          - { os: windows-2022, python: python }
+          - { os: windows-2025, python: python }
+          - { os: windows-11-arm, python: python }
+          # The oldest and the newest Python for Core
+          - { os: ubuntu-24.04, python: python, version: "3.9" }
+          - { os: ubuntu-24.04, python: python, version: "3.15" }
+          - { os: windows-2025, python: python, version: "3.9" }
+          - { os: windows-2025, python: python, version: "3.15" }
+    env: &env
+      PYTHON: ${{ matrix.python }}
+    steps: &steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # a scenario needs the tag v1.2.2
+          persist-credentials: false
+      - if: matrix.version
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.version }}
+      - name: Show the Python
+        run: $PYTHON -c "import sys; print(sys.version, sys.executable)"
+      - name: Fast tests
+        run: $PYTHON -m unittest -v tests/test_fast.py
+      - name: Download the real packages
+        run: |
+          $PYTHON -m pip download --only-binary=:all: -d "$RUNNER_TEMP/packages" platformio pip
+      - name: Scenarios
+        run: INSTALLER_TEST_PACKAGES="$RUNNER_TEMP/packages" $PYTHON -m unittest -v tests/test_scenarios.py
+
+  macos:
+    if: >-
+      inputs.full || (github.event_name == 'push' && (github.ref == 'refs/heads/master'
+      || startsWith(github.ref, 'refs/heads/release/')
+      || startsWith(github.ref, 'refs/heads/hotfix/')))
+    name: ${{ matrix.os }}, ${{ matrix.version || matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, python: /usr/bin/python3 }
+          - { os: macos-15-intel, python: /usr/bin/python3 }
+          - { os: macos-15, python: python3 }
+          - { os: macos-26, python: python3 }
+          - { os: macos-15-intel, python: python3 }
+          - { os: macos-15-intel, python: python, version: "3.9" }
+          - { os: macos-26, python: python, version: "3.15" }
+    env: *env
+    steps: *steps
+
+  python-3-6:
+    # Python 3.6 only starts the file, searches a newer Python and hands over to it
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+    name: Python 3.6
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Make a system with Python 3.6 and 3.13
+        run: |
+          docker build -t two-pythons - <<'END'
+          FROM python:3.6-slim-bullseye@sha256:2cfebc27956e6a55f78606864d91fe527696f9e32a724e6f9702b5f9602d0474 AS old
+          FROM python:3.13-slim-bullseye@sha256:e98b521460ee75bca92175c16247bdf7275637a8faaeb2bcfa19d879ae5c4b9a
+          COPY --from=old /usr/local /opt/old
+          ENV LD_LIBRARY_PATH=/opt/old/lib PYTHONDONTWRITEBYTECODE=1
+          END
+      - name: Fast tests
+        run: docker run --rm -v "$PWD:/repo:ro" -w /repo two-pythons /opt/old/bin/python3.6 -m unittest -v tests/test_fast.py
+      - name: Install with the newer Python
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" two-pythons sh -ec '
+            /opt/old/bin/python3.6 /repo/get-platformio.py --json | tee /tmp/state.json
+            grep "\"python_version\": \"3\.13\." /tmp/state.json
+            /opt/old/bin/python3.6 /repo/get-platformio.py status
+            ~/.platformio/penv/bin/pio --version'
+
+  debian-without-venv:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+    name: Debian without python3-venv
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container: debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+    steps:
+      - name: Install Python
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git openssl python3 python3-pip
+          if python3 -c "import ensurepip"; then echo "ensurepip is here"; exit 1; fi
+          useradd --create-home anna
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Root may write everywhere, so the tests run as a normal user
+      - name: Tests
+        run: |
+          cp -r "$GITHUB_WORKSPACE" /home/anna/repo
+          chown -R anna: /home/anna/repo
+          su anna -c '
+            set -e
+            cd ~/repo
+            python3 -m unittest -v tests/test_fast.py
+            python3 -m pip download --only-binary=:all: -d ~/packages platformio pip
+            INSTALLER_TEST_PACKAGES=~/packages python3 -m unittest -v tests/test_scenarios.py'
+
+  windows-blocks-pio:
+    # Smart App Control blocks pio.exe on some computers with error 4551. A rule of
+    # App Control for Business gives the same error.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+    name: Windows blocks pio.exe
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      INSTALLER_TEST_BLOCKED: C:\installer-test\core\penv\Scripts\pio.exe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Block pio.exe
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $policy = "$env:RUNNER_TEMP\policy.xml"
+          Copy-Item "$env:windir\schemas\CodeIntegrity\ExamplePolicies\AllowAll.xml" $policy
+          $rule = New-CIPolicyRule -FilePathRule $env:INSTALLER_TEST_BLOCKED -Deny
+          Merge-CIPolicy -OutputFilePath $policy -PolicyPaths $policy -Rules $rule | Out-Null
+          Set-RuleOption -FilePath $policy -Option 3 -Delete  # no audit mode: really block
+          Set-RuleOption -FilePath $policy -Option 11  # leave scripts alone
+          Set-RuleOption -FilePath $policy -Option 18  # also in a folder of a normal user
+          $id = (Set-CIPolicyIdInfo -FilePath $policy -ResetPolicyID) -replace '^.*(\{.*\}).*$', '$1'
+          $binary = "$env:RUNNER_TEMP\$id.cip"
+          ConvertFrom-CIPolicy -XmlFilePath $policy -BinaryFilePath $binary | Out-Null
+          Get-Content $policy
+          CiTool.exe --update-policy $binary -json
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Core works without pio.exe
+        run: python -m unittest -v tests.test_scenarios.BlockedTest

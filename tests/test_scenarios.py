@@ -30,6 +30,8 @@ from package_index import PackageIndex, create_core_wheel  # noqa: E402
 REPO_DIR = os.path.dirname(TESTS_DIR)
 SCRIPT = os.path.join(REPO_DIR, "get-platformio.py")
 PACKAGES = os.environ.get("INSTALLER_TEST_PACKAGES")
+# The path of a pio.exe that a rule of Windows blocks, see ci.yml
+BLOCKED = os.environ.get("INSTALLER_TEST_BLOCKED")
 IS_WINDOWS = os.name == "nt"
 BIN = "Scripts" if IS_WINDOWS else "bin"
 EXE = ".exe" if IS_WINDOWS else ""
@@ -492,6 +494,28 @@ class OldCoreSurvivesTest(ScenarioTestCase):
             self.assertEqual(self.penv_id(), before)
         self.assertEqual(self.install("upgrade")["core_version"], "2.0.0")
 
+    @unittest.skipUnless(
+        sys.platform == "linux" and os.environ.get("CI") and shutil.which("sudo"),
+        "needs sudo without a password, as on a computer of the CI",
+    )
+    def test_sudo_in_the_home_of_another_user(self):
+        before = self.penv_id()
+        variables = ["%s=%s" % item for item in self.env.items()]
+        process = subprocess.run(
+            ["sudo", "-n", "env"] + variables + self.command("upgrade", "--json"),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=self.home,
+        )
+        self.stderr = process.stderr.decode()
+        state = json.loads(process.stdout.decode())
+        self.assert_failed(process.returncode, state, error="sudo")
+        self.assertEqual(self.penv_id(), before)
+        for name in os.listdir(self.core_dir):
+            path = os.path.join(self.core_dir, name)
+            self.assertEqual(os.lstat(path).st_uid, os.getuid(), path)
+
     def test_another_installer_works_too_long(self):
         self.index.mode = "hold-files"
         self.index.file_requested.clear()
@@ -565,6 +589,25 @@ class OldCoreSurvivesTest(ScenarioTestCase):
         with open(os.path.join(disk, "big-file"), "wb") as fp:
             fp.write(b"0" * max(free - 5000000, 0))
         self.assert_failed(*self.run_script("upgrade"), error="disk-full")
+
+
+@unittest.skipUnless(BLOCKED, "needs a rule of Windows that blocks pio.exe")
+class BlockedTest(ScenarioTestCase):
+    def test_core_works_without_pio_exe(self):
+        self.set_core_dir(os.path.dirname(os.path.dirname(os.path.dirname(BLOCKED))))
+        self.addCleanup(installer.remove_tree, self.core_dir)
+        self.add_core("1.0.0")
+        state = self.install()
+        with self.assertRaises(OSError) as context:
+            subprocess.call([BLOCKED, "--version"])
+        self.assertEqual(context.exception.winerror, 4551)
+        self.assertIn("WinError 4551", state["warning"])
+        self.assertEqual(subprocess.call(state["command"], env=self.env), 0)
+        self.assertEqual(self.run_script("status")[0], 0)
+        # A blocked pio.exe is no reason to install again
+        before = self.penv_id()
+        self.install()
+        self.assertEqual(self.penv_id(), before)
 
 
 @unittest.skipIf(IS_WINDOWS, "SIGKILL of POSIX")

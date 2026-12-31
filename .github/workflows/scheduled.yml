@@ -1,0 +1,97 @@
+name: Scheduled
+
+# The way of a user: download the file, install PlatformIO Core from PyPI, start it.
+#
+# The variable OFFICIAL_VERSION of this repository, like 2.0.0, is the release behind
+# the official address. Without it, only a change of this file runs the installation,
+# with the installer of the same commit.
+#
+# Every day: Linux and Windows. On Monday also macOS and the complete tests, because
+# computers with macOS are few.
+on:
+  schedule:
+    - cron: "23 5 * * 0,2-6"
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+  workflow_call:
+  push:
+    branches: ["**"]
+    paths: [.github/workflows/scheduled.yml]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  OFFICIAL_URL: https://go.piolabs.com/get-platformio.py
+  GITHUB_URL: https://raw.githubusercontent.com/platformio/platformio-core-installer/master/get-platformio.py
+
+jobs:
+  compare:
+    name: The official address gives the chosen release
+    if: vars.OFFICIAL_VERSION != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ vars.OFFICIAL_VERSION }}
+    steps:
+      - run: |
+          curl -fsSL --retry 3 "$OFFICIAL_URL" -o get-platformio.py
+          gh release download "v$VERSION" --pattern get-platformio.py.sha256
+          sha256sum --check get-platformio.py.sha256
+
+  install:
+    name: ${{ matrix.os }}, ${{ matrix.address }}
+    if: vars.OFFICIAL_VERSION != '' || (github.event_name == 'push' && github.ref_type == 'branch')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        address: [official, github]
+    steps: &steps
+      - name: Download
+        env:
+          URL: ${{ matrix.address == 'official' && env.OFFICIAL_URL || env.GITHUB_URL }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME $GITHUB_REF_TYPE" = "push branch" ]; then
+            URL="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/get-platformio.py"
+          fi
+          curl -fsSL --retry 3 "$URL" -o get-platformio.py
+      - name: Install and start
+        run: |
+          python=$(command -v python3 || command -v python)
+          "$python" get-platformio.py
+          "$python" get-platformio.py status --json | tee state.json
+          "$python" -c "
+          import json, subprocess
+          state = json.load(open('state.json'))
+          assert state['warning'] is None, state['warning']
+          subprocess.check_call(state['command'] + ['system', 'info'])"
+          "$python" get-platformio.py upgrade
+
+  install-macos:
+    name: macos-latest, ${{ matrix.address }}
+    if: >-
+      github.event.schedule != '23 5 * * 0,2-6' && (vars.OFFICIAL_VERSION != ''
+      || (github.event_name == 'push' && github.ref_type == 'branch'))
+    runs-on: macos-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        address: [official, github]
+    steps: *steps
+
+  complete-tests:
+    # Not after a release: its branch and master already had them
+    if: github.event.schedule != '23 5 * * 0,2-6' && github.ref_type == 'branch'
+    uses: ./.github/workflows/ci.yml
+    with:
+      full: true
