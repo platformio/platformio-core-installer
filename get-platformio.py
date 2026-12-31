@@ -40,6 +40,7 @@ import stat
 import subprocess
 import sys
 import time
+import traceback
 import urllib.parse
 import urllib.request
 
@@ -49,6 +50,7 @@ IS_WINDOWS = os.name == "nt"
 LOCK_TIMEOUT = 10 * 60
 DEVELOP_URL = "https://github.com/platformio/platformio-core/archive/develop.zip"
 HELP_URL = "https://go.piolabs.com/install/"
+ISSUE_URL = "https://github.com/platformio/platformio-core-installer/issues/new"
 
 EXIT_READY = 0
 EXIT_FAILED = 1
@@ -105,14 +107,191 @@ PROBE_CODE = (
 )
 
 
+# Errors: each code has a page behind HELP_URL and one next step
+
+HINTS = {
+    "python": (
+        "install Python %d.%d or later from https://www.python.org/downloads/, "
+        "or name one with --python PATH." % CORE_PYTHON
+    ),
+    "system": "use Linux, macOS 64-bit or Windows 64-bit with the usual Python.",
+    "sudo": "run this command again without sudo.",
+    "busy": "wait until the other installer is done, then run this command again.",
+    "in-use": "close VS Code, serial monitors and terminals, then run this again.",
+    "permission": (
+        "make yourself the owner of this folder, or set PLATFORMIO_CORE_DIR to "
+        "another one."
+    ),
+    "disk-full": "free some space, then run this command again.",
+    "network": (
+        "check the internet connection. Behind a proxy, set HTTPS_PROXY, then run "
+        "this command again."
+    ),
+    "proxy": "set HTTPS_PROXY to http://USER:PASSWORD@HOST:PORT of an HTTP proxy.",
+    "certificate": (
+        "set PIP_CERT to the certificate file of your company, or use Python 3.10 or "
+        "later."
+    ),
+    "package": "check the version and the address of the package index.",
+    "blocked": "open the help page.",
+    "core": "read the log, then report the problem on GitHub.",
+    "internal": "read the log, then report the problem on GitHub.",
+    "cancelled": "run this command again.",
+}
+
+# What pip and the system say. The first match counts, so the causes stand before
+# their consequences: without a network, the last line of pip says that there is no
+# such version. The numbers of errors are safe, but Windows translates the words.
+CAUSES = [
+    (r"Errno (28|69|122)\]|WinError 112\]", "disk-full", "the disk is full"),
+    (
+        r"WinError (4551|1260|225)\]",
+        "blocked",
+        "a rule of this computer blocks a program",
+    ),
+    (r"WinError 32\]", "in-use", "another program uses files of PlatformIO Core"),
+    (r"from versions: (?!none)", "package", "{index} does not offer {package}"),
+    (
+        r"407 (Proxy|Client)|HTTP Error 407",
+        "proxy",
+        "the proxy wants a login, or refuses this one",
+    ),
+    (r"SOCKS|unknown url type: socks", "proxy", "SOCKS proxies are not supported"),
+    (
+        r"CERTIFICATE_VERIFY_FAILED|SSLCertVerificationError|TLS CA certificate bundle",
+        "certificate",
+        "cannot check the certificate of {index}",
+    ),
+    (
+        r"DO NOT MATCH THE HASHES",
+        "network",
+        "a damaged file arrived from {index}",
+    ),
+    (
+        r"connection broken|timed out|NewConnectionError|NameResolutionError"
+        r"|MaxRetryError|ConnectionResetError|RemoteDisconnected|IncompleteRead"
+        r"|incomplete-download",
+        "network",
+        "cannot reach {host}",
+    ),
+    (r"Errno (1|13|30)\]|WinError 5\]", "permission", "no right to write"),
+    (
+        r"Could not find a version|No matching distribution|HTTP Error 4",
+        "package",
+        "{index} does not offer {package}, or refuses to answer",
+    ),
+]
+
+
 class InstallerError(Exception):
     """A failure that the user can understand, with one next step"""
 
-    def __init__(self, code, message, hint):
+    def __init__(self, code, message, hint=None):
         super().__init__(message)
         self.code = code
-        self.message = message
-        self.hint = hint
+        self.message = hide_logins(" ".join(message.split()))
+        self.hint = hint or HINTS[code]
+
+
+def explain(text):
+    """Find the cause of a failure in the output of pip or in an error"""
+
+    def find(pattern, default):
+        match = re.search(pattern, text)
+        return match.group(1) if match else default
+
+    index = find(r"Looking in indexes: ([^\s,]+)", "https://pypi.org/simple")
+    index = urllib.parse.urlsplit(hide_logins(index)).netloc
+    for pattern, code, message in CAUSES:
+        if re.search(pattern, text):
+            message = message.format(
+                index=index,
+                host=find(r"host='([^']+)'", index),
+                package=find(r"satisfies the requirement (\S+)", "this package"),
+            )
+            return InstallerError(code, message)
+    lines = text.strip().splitlines() or ["no output"]
+    return InstallerError("internal", re.sub(r"^ERROR: ", "", lines[-1]))
+
+
+def explain_exception(exc):
+    error = explain(str(exc)) if isinstance(exc, OSError) else None
+    if error is None or error.code == "internal":
+        return InstallerError("internal", "%s: %s" % (type(exc).__name__, exc))
+    return error
+
+
+# Log
+
+
+def hide_logins(text):
+    text = re.sub(r"://[^/\s'\"]*@", "://", text)
+    return re.sub(r"[^\s/'\"@:]+:[^\s/'\"]+@(?=\w)", "", text)
+
+
+def clean(text):
+    """Remove the names of users and the logins in addresses"""
+    text = hide_logins(text)
+    home = expand_home("~")
+    if os.path.dirname(home) != home:
+        forms = {home, os.path.realpath(home)}
+        forms |= {repr(form)[1:-1] for form in forms} | {
+            ascii(form)[1:-1] for form in forms
+        }
+        forms.add(urllib.parse.quote(home))
+        for form in sorted(forms, key=len, reverse=True):
+            flags = re.IGNORECASE if IS_WINDOWS else 0
+            text = re.sub(re.escape(form) + r"(?![\w-])", "~", text, flags=flags)
+    # Other users, and the short names of Windows like ANNA~1
+    text = re.sub(r"(?i)\b[a-z]:[\\/]+users[\\/]+[^\\/:*?\"<>|\r\n]+", "~", text)
+    return re.sub(r"(?<![\w.])/(home|Users)/[^/\s:'\"]+", "~", text)
+
+
+class Log:
+    """Keeps everything that happens, for one run. It never leaves the computer.
+
+    The file is open only while this installer has the lock.
+    """
+
+    def __init__(self, verbose=False):
+        self.verbose = verbose  # also show the output of pip
+        self.path = None
+        self.lines = []
+        self.file = None
+
+    def open(self, core_dir):
+        if self.file:
+            return
+        path = os.path.join(core_dir, ".cache", "installer.log")
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            self.file = open(  # pylint: disable=consider-using-with
+                path, "w", encoding="utf-8", errors="backslashreplace"
+            )
+        except OSError:
+            return  # the installation is more important than its log
+        self.path = path
+        self._save(self.lines)
+
+    def write(self, text):
+        lines = clean(text).splitlines()
+        self.lines.extend(lines)
+        self._save(lines)
+
+    def _save(self, lines):
+        if self.file:
+            with contextlib.suppress(OSError):  # the disk can be full
+                self.file.write("".join(line + "\n" for line in lines))
+                self.file.flush()
+
+    def close(self):
+        if self.file:
+            with contextlib.suppress(OSError):
+                self.file.close()
+            self.file = None
+
+
+LOG = Log()
 
 
 # Command line
@@ -208,11 +387,14 @@ def run_python(python_exe, *args):
             [python_exe, "-I", "-B"] + list(args),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             timeout=60,
             check=True,
         ).stdout.decode("utf-8", "replace")
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        output = getattr(exc, "stderr", None) or b""
+        LOG.write("%s does not work: %s" % (python_exe, type(exc).__name__))
+        LOG.write(output.decode("utf-8", "replace") or str(exc))
         return None
 
 
@@ -311,21 +493,17 @@ def search_python():
 
 def choose_python(wished):
     """Return the Python for Core: the wished, the running, or the newest in PATH"""
-    hint = (
-        "install Python %d.%d or later from https://www.python.org/downloads/, "
-        "or name one with --python PATH." % CORE_PYTHON
-    )
     path = wished or sys.executable
     info = probe_python(path)
     reason = why_unsuitable(info) if info else "does not start"
     if reason is None:
         return info
     if wished:
-        raise InstallerError("python", "%s %s" % (wished, reason), hint)
+        raise InstallerError("python", "%s %s" % (wished, reason))
     info = search_python()
     if info is None:
         needs = "PlatformIO Core needs Python %d.%d or later" % CORE_PYTHON
-        raise InstallerError("python", "%s; %s %s" % (needs, path, reason), hint)
+        raise InstallerError("python", "%s; %s %s" % (needs, path, reason))
     return info
 
 
@@ -443,7 +621,11 @@ def show_status(core_dir):
 
 
 def make_ready(core_dir, args, argv):
+    LOG.write("get-platformio.py %s %s" % (VERSION, " ".join(argv)))
+    LOG.write("Python %s, %s" % (platform.python_version(), sys.executable))
+    LOG.write(platform.platform())
     if os.path.lexists(get_penv_dir(core_dir) + ".old"):
+        check_before_change(core_dir)
         # Needs no suitable Python, so do it before the search for one
         with lock_core_dir(core_dir):
             recover(core_dir)
@@ -452,6 +634,7 @@ def make_ready(core_dir, args, argv):
     if args.command == "install" and state["status"] == "ready" and nothing_wished:
         return state, ready_lines(state)
 
+    check_before_change(core_dir)
     info = choose_python(args.python)
     hand_over(info, argv)
     with lock_core_dir(core_dir) as lock:
@@ -486,6 +669,59 @@ def version_key(version):
     return numbers, version[len(release) :]
 
 
+# Checks before a change
+
+
+def check_before_change(core_dir):
+    check_system()
+    check_sudo(core_dir)
+    check_writable(core_dir)
+
+
+def check_system():
+    name = None
+    if sys.platform == "android" or hasattr(sys, "getandroidapilevel"):
+        name = "Android"
+    elif sys.platform in ("cygwin", "msys"):
+        name = "Cygwin and MSYS2"
+    elif (
+        IS_WINDOWS
+        and os.environ.get("PROCESSOR_ARCHITECTURE") == "x86"
+        and "PROCESSOR_ARCHITEW6432" not in os.environ
+    ):
+        name = "Windows 32-bit"
+    if name:
+        raise InstallerError("system", "%s: this system is not supported" % name)
+
+
+def check_sudo(core_dir):
+    """Refuse to leave files of root in the home folder of a normal user.
+
+    Root without sudo is fine: containers work like this.
+    """
+    if IS_WINDOWS or os.geteuid() != 0 or os.environ.get("SUDO_UID", "0") == "0":
+        return
+    home = expand_home("~")
+    if core_dir.startswith(home + os.sep) and get_owner(home) != 0:
+        raise InstallerError("sudo", "sudo would give the files in %s to root" % home)
+
+
+def get_owner(path):
+    return os.stat(path).st_uid
+
+
+def check_writable(core_dir):
+    parent = core_dir
+    while not os.path.exists(parent):
+        parent = os.path.dirname(parent)
+    penv_dir = get_penv_dir(core_dir)
+    cache_dir = os.path.join(core_dir, ".cache")
+    for path in (parent, cache_dir, penv_dir, penv_dir + ".old"):
+        if os.path.exists(path) and not os.access(path, os.W_OK | os.X_OK):
+            owner = "" if IS_WINDOWS or get_owner(path) else ", it belongs to root"
+            raise InstallerError("permission", "no right to write to " + path + owner)
+
+
 # Replacement of penv
 #
 # The present environment moves to penv.old and comes back after any failure.
@@ -502,12 +738,9 @@ def lock_core_dir(core_dir):
             say("Waiting for another installer ...", sys.stderr)
             while not try_lock(lock):
                 if time.monotonic() > end:
-                    raise InstallerError(
-                        "busy",
-                        "another installer is still working",
-                        "wait until it is done, then run this command again.",
-                    )
+                    raise InstallerError("busy", "another installer is still working")
                 time.sleep(0.5)
+        LOG.open(core_dir)
         yield lock
 
 
@@ -559,9 +792,7 @@ def replace_penv(core_dir, args, info, lock):
         say("Installing PlatformIO Core ...", sys.stderr)
         install_core(penv_dir, args.core_version, lock)
         if not core_starts(penv_dir):
-            raise InstallerError(
-                "core", "the new PlatformIO Core does not start", "open the help page."
-            )
+            raise InstallerError("core", "the new PlatformIO Core does not start")
         write_state_file(penv_dir, info)
     except BaseException:  # also Ctrl+C
         if is_first:
@@ -665,12 +896,17 @@ def no_interruption():
 
 
 def create_penv(penv_dir, info, lock):
-    command = [info["executable"], "-I", "-m", "venv", penv_dir]
+    # venv hides why pip cannot be installed, so this is a step of its own
+    start = ["-I", "-X", "utf8", "-m"]
+    run_step(
+        [info["executable"]] + start + ["venv", "--without-pip", penv_dir],
+        lock,
+    )
     if info["ensurepip"]:
-        run_step(command, lock)
+        python_exe = get_program(penv_dir, "python")
+        run_step([python_exe] + start + ["ensurepip", "--default-pip"], lock)
     else:
         # Debian and Ubuntu have ensurepip in a package of its own
-        run_step(command + ["--without-pip"], lock)
         install_pip(penv_dir, info, lock)
     # Later, platforms install their packages with pip into this environment
     with open(os.path.join(penv_dir, "pip.conf"), "w", encoding="utf-8") as fp:
@@ -692,11 +928,11 @@ def pip_install(penv_dir, pip):
     python_exe = get_program(penv_dir, "python")
     start = ["-m", pip] if pip == "pip" else [pip]
     options = ["install", "--prefix", penv_dir, "--target="]
-    return [python_exe, "-I"] + start + options
+    return [python_exe, "-I", "-X", "utf8"] + start + options
 
 
 def run_step(command, lock):
-    """Run a program that changes penv"""
+    """Run a program that changes penv, with its output in the log"""
     env = dict(os.environ)
     for name in (
         "PIP_PREFIX",
@@ -709,7 +945,9 @@ def run_step(command, lock):
     env.update(PIP_USER="0", PIP_NO_INPUT="1", PIP_DISABLE_PIP_VERSION_CHECK="1")
     if env.get("PIP_RETRIES") == "0":
         env["PIP_RETRIES"] = "1"  # without a retry, pip hides the cause of a failure
-    process = subprocess.run(
+    LOG.write("$ " + " ".join(command))
+    output = []
+    with subprocess.Popen(
         command,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -717,13 +955,18 @@ def run_step(command, lock):
         env=env,
         # When the installer is killed, this program goes on and still has the lock
         **({} if IS_WINDOWS else {"pass_fds": [lock.fileno()]}),
-        check=False,
-    )
+    ) as process:
+        try:
+            for line in process.stdout:
+                output.append(line.decode("utf-8", "replace").rstrip())
+                LOG.write(output[-1])
+                if LOG.verbose:
+                    print_line(hide_logins(output[-1]), sys.stderr)
+        except BaseException:  # also Ctrl+C
+            process.kill()
+            raise
     if process.returncode != 0:
-        lines = process.stdout.decode("utf-8", "replace").strip().splitlines()
-        raise InstallerError(
-            "internal", lines[-1] if lines else "no output", "open the help page."
-        )
+        raise explain("\n".join(output))
 
 
 def install_pip(penv_dir, info, lock):
@@ -734,17 +977,12 @@ def install_pip(penv_dir, info, lock):
         fetch(page_url).decode("utf-8", "replace"), page_url, info["version"]
     )
     if not found:
-        raise InstallerError(
-            "package", "the package index does not offer pip", "check PIP_INDEX_URL."
-        )
+        host = urllib.parse.urlsplit(page_url).hostname
+        raise InstallerError("package", "%s does not offer pip" % host)
     url, sha256 = found
     content = fetch(url)
     if hashlib.sha256(content).hexdigest() != sha256:
-        raise InstallerError(
-            "network",
-            "the package index sent a damaged file",
-            "run this command again, or check the proxy or the mirror.",
-        )
+        raise explain("THESE PACKAGES DO NOT MATCH THE HASHES")
     wheel = os.path.join(penv_dir, urllib.parse.urlsplit(url).path.split("/")[-1])
     with open(wheel, "wb") as fp:
         fp.write(content)
@@ -825,17 +1063,22 @@ def fetch(url):
         with opener.open(request, timeout=30) as response:
             return response.read()
     except OSError as exc:
-        raise InstallerError(
-            "network",
-            "cannot download from %s: %s" % (address.hostname, exc),
-            "check the internet connection.",
-        )
+        LOG.write("%s: %s" % (address.geturl(), exc))
+        error = explain("Looking in indexes: %s\n%s" % (address.geturl(), exc))
+        if error.code == "internal":
+            error = InstallerError("network", "cannot reach %s" % address.hostname)
+        raise error from exc
 
 
 # Output
 
 
 def say(text, stream):
+    LOG.write(text)
+    print_line(text, stream)
+
+
+def print_line(text, stream):
     """Print a line. Escape the letters that the console cannot show."""
     encoding = getattr(stream, "encoding", None) or "ascii"
     print(text.encode(encoding, "backslashreplace").decode(encoding), file=stream)
@@ -869,36 +1112,65 @@ def run_command(core_dir, args, argv):
             return state, lines, EXIT_READY if ready else EXIT_NOT_READY
         state, lines = make_ready(core_dir, args, argv)
         return state, lines, EXIT_READY
-    except InstallerError as exc:
-        error = exc
     except KeyboardInterrupt:
-        error = InstallerError("cancelled", "stopped by the user", "run it again.")
+        error = InstallerError("cancelled", "stopped by the user")
     except Exception as exc:  # pylint: disable=broad-except
-        error = InstallerError(
-            "internal", "%s: %s" % (type(exc).__name__, exc), "open the help page."
-        )
-    state = read_state(core_dir, start_core=True)
-    state["error"] = {
-        "code": error.code,
-        "message": error.message,
-        "hint": error.hint,
-        "help": HELP_URL + error.code,
-    }
+        error = exc if isinstance(exc, InstallerError) else explain_exception(exc)
+        if error.code == "internal" and args.command != "status":
+            LOG.open(core_dir)
+        LOG.write(traceback.format_exc())
+    with no_interruption():
+        state = read_state(core_dir, start_core=True)
+        state["error"] = {
+            "code": error.code,
+            "message": error.message,
+            "hint": error.hint,
+            "help": HELP_URL + error.code,
+        }
+        print_failure(error, state)
+    return state, [], EXIT_FAILED
+
+
+def print_failure(error, state):
     say("error: %s (%s)" % (error.message, error.code), sys.stderr)
     say(describe_failure(state), sys.stderr)
     say("Next: " + error.hint, sys.stderr)
     say("Help: " + HELP_URL + error.code, sys.stderr)
-    return state, [], EXIT_FAILED
+    if LOG.path:
+        print_line("Log: " + LOG.path, sys.stderr)
+    if error.code in ("core", "internal"):
+        print_line("Report: " + issue_url(error, state), sys.stderr)
+
+
+def issue_url(error, state):
+    """An address that fills in a new issue. The user sees it before sending it."""
+    body = (
+        "Code: %s\nInstaller: %s\nCore: %s\nPython: %s\nSystem: %s\n\n"
+        "The end of the log:\n```\n%s\n```\n"
+        % (
+            error.code,
+            VERSION,
+            state["core_version"],
+            platform.python_version(),
+            platform.platform(),
+            "\n".join(LOG.lines)[-1200:],
+        )
+    )
+    title = "%s: %s" % (error.code, clean(error.message)[:100])
+    return ISSUE_URL + "?" + urllib.parse.urlencode({"title": title, "body": body})
 
 
 def main(argv):
+    global LOG  # pylint: disable=global-statement
     args = parse_args(argv)
+    LOG = Log(args.verbose)
     stop_like_ctrl_c()
     state, lines, exit_code = run_command(get_core_dir(), args, argv)
     if args.json:
         lines = [json.dumps(state)]
     for line in lines:
-        say(line, sys.stdout)
+        print_line(line, sys.stdout)
+    LOG.close()
     return exit_code
 
 

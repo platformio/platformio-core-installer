@@ -70,8 +70,10 @@ def setUpModule():  # pylint: disable=invalid-name
 
 class ScenarioTestCase(unittest.TestCase):
     def setUp(self):
-        self.home = os.path.realpath(tempfile.mkdtemp(prefix="installer-test-"))
-        self.addCleanup(installer.remove_tree, self.home)
+        folder = os.path.realpath(tempfile.mkdtemp(prefix="installer-test-"))
+        self.addCleanup(installer.remove_tree, folder)
+        self.home = os.path.join(folder, "secret-user")
+        os.mkdir(self.home)
         self.packages = os.path.join(self.home, "packages")
         os.mkdir(self.packages)
         self.index = PackageIndex(self.packages)
@@ -132,9 +134,24 @@ class ScenarioTestCase(unittest.TestCase):
             cwd=self.home,
         )
         self.stderr = process.stderr.decode("utf-8", "replace")
-        self.assertNotIn("Traceback", self.stderr)
+        # The address of the report holds the end of the log
+        self.assertNotIn("Traceback", self.stderr.split("\nReport: ")[0])
+        self.assert_nothing_secret(self.stderr + process.stdout.decode())
         state = json.loads(process.stdout.decode()) if process.stdout else None
         return process.returncode, state
+
+    def read_log(self):
+        path = os.path.join(self.core_dir, ".cache", "installer.log")
+        if not os.path.isfile(path):
+            return ""
+        with open(path, encoding="utf-8") as fp:
+            return fp.read()
+
+    def assert_nothing_secret(self, output):
+        self.assertNotIn("secret-password", output)
+        log = self.read_log()
+        for text in ("secret-user", "secret-password", "secret-login"):
+            self.assertNotIn(text, log)
 
     def install(self, *args, **kwargs):
         code, state = self.run_script(*args, **kwargs)
@@ -334,8 +351,12 @@ class OldCoreSurvivesTest(ScenarioTestCase):
         self.install()
         self.add_core("2.0.0")
 
-    def assert_failed(self, code, state):
+    def assert_failed(self, code, state, error=None):
         self.assertEqual(code, 1)
+        if error:
+            self.assertEqual(state["error"]["code"], error, state["error"])
+            self.assertIn("(%s)\n" % error, self.stderr)
+            self.assertEqual(self.stderr.count("\nNext: "), 1, self.stderr)
         self.assertEqual(state["status"], "ready")
         self.assertEqual(state["core_version"], "1.0.0")
         self.assertIsNotNone(state["error"])
@@ -344,20 +365,112 @@ class OldCoreSurvivesTest(ScenarioTestCase):
 
     def test_no_network(self):
         self.env["PIP_INDEX_URL"] = "http://127.0.0.1:9/simple"
-        self.assert_failed(*self.run_script("upgrade"))
+        self.assert_failed(*self.run_script("upgrade"), error="network")
+        self.assertIn("Retrying", self.read_log())
+        self.assertNotIn("Retrying", self.stderr)
+
+    def test_silent_index(self):
+        self.index.mode = "silent"
+        self.env.update(PIP_TIMEOUT="1", PIP_RETRIES="0")
+        self.assert_failed(*self.run_script("upgrade"), error="network")
 
     def test_wrong_file(self):
         self.index.mode = "wrong-file"
-        self.assert_failed(*self.run_script("upgrade"))
+        self.assert_failed(*self.run_script("upgrade"), error="network")
 
     def test_version_that_does_not_exist(self):
-        self.assert_failed(*self.run_script("--core-version", "9.0.0"))
+        code, state = self.run_script("--core-version", "9.0.0")
+        self.assert_failed(code, state, error="package")
+        self.assertIn("platformio==9.0.0", state["error"]["message"])
+
+    def test_mirror_that_refuses(self):
+        self.index.mode = "forbidden"
+        code, state = self.run_script("upgrade")
+        self.assert_failed(code, state, error="package")
+        self.assertIn(self.index.address, state["error"]["message"])
+
+    def test_verbose(self):
+        self.env["PIP_INDEX_URL"] = self.index.url.replace(
+            "://", "://secret-login:secret-password@"
+        )
+        self.install("upgrade", "--verbose")
+        self.assertIn("Successfully installed platformio-2.0.0", self.stderr)
+        self.install("upgrade")
+        self.assertNotIn("Successfully installed", self.stderr)
+        self.assertIn("Successfully installed platformio-2.0.0", self.read_log())
+
+    def test_proxy(self):
+        proxy = "http://%s" + self.index.address
+        self.env.update(
+            PIP_INDEX_URL="http://index.test/simple",
+            PIP_TRUSTED_HOST="index.test",
+            HTTP_PROXY=proxy % "",
+        )
+        self.install("upgrade")
+        self.index.proxy_login = "secret-login:secret-password"
+        self.env["HTTP_PROXY"] = proxy % "secret-login:secret-password@"
+        self.install("upgrade")
+        self.add_core("1.0.0")
+        self.install("--core-version", "1.0.0")
+        self.env["PIP_INDEX_URL"] = "https://index.test/simple"
+        self.env["HTTPS_PROXY"] = proxy % ""
+        self.assert_failed(*self.run_script("upgrade"), error="proxy")
+        self.env["HTTPS_PROXY"] = "socks5://secret-login:secret-password@127.0.0.1:9"
+        self.assert_failed(*self.run_script("upgrade"), error="proxy")
+
+    def test_unknown_certificate(self):
+        pem = os.path.join(self.home, "certificate.pem")
+        config = os.path.join(self.home, "openssl.cnf")
+        with open(config, "w") as fp:
+            fp.write(
+                "[req]\ndistinguished_name = dn\nx509_extensions = ext\nprompt = no\n"
+                "[dn]\nCN = localhost\n[ext]\nsubjectAltName = DNS:localhost\n"
+                "basicConstraints = critical,CA:TRUE\nkeyUsage = critical,"
+                "digitalSignature,keyCertSign\nextendedKeyUsage = serverAuth\n"
+            )
+        try:
+            subprocess.check_output(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes"]
+                + ["-days", "2", "-config", config, "-keyout", pem, "-out", pem + "2"],
+                stderr=subprocess.STDOUT,
+            )
+        except (OSError, subprocess.CalledProcessError) as exc:
+            self.skipTest("openssl does not work: %s" % exc)
+        with open(pem, "a") as target, open(pem + "2") as source:
+            target.write(source.read())
+        with PackageIndex(self.packages, certificate=pem) as index:
+            self.env["PIP_INDEX_URL"] = index.url
+            self.assert_failed(*self.run_script("upgrade"), error="certificate")
+            self.env["PIP_CERT"] = pem + "2"
+            self.assertEqual(self.install("upgrade")["core_version"], "2.0.0")
+
+    @unittest.skipIf(IS_WINDOWS or os.geteuid() == 0, "root may write everywhere")
+    def test_no_right_to_write(self):
+        before = self.penv_id()
+        os.chmod(self.core_dir, 0o555)
+        self.addCleanup(os.chmod, self.core_dir, 0o755)
+        self.assert_failed(*self.run_script("upgrade"), error="permission")
+        self.assertEqual(self.penv_id(), before)
+
+    def test_another_installer_works_too_long(self):
+        self.index.mode = "hold-files"
+        self.index.file_requested.clear()
+        first = self.popen("upgrade")
+        self.assertTrue(self.index.file_requested.wait(60))
+        code, state = self.run_script("upgrade", patch="m.LOCK_TIMEOUT = 1")
+        self.assertEqual((code, state["error"]["code"]), (1, "busy"))
+        self.assertNotIn("Log: ", self.stderr)
+        self.index.release()
+        self.assertEqual(first.wait(120), 0)
+        self.assert_core("2.0.0")
+        self.assertIn("Installing PlatformIO Core", self.read_log())
 
     def test_new_core_does_not_start(self):
         self.add_core("3.0.0", starts=False)
         code, state = self.run_script("upgrade")
-        self.assert_failed(code, state)
-        self.assertEqual(state["error"]["code"], "core")
+        self.assert_failed(code, state, error="core")
+        self.assertIn("\nReport: https://github.com/", self.stderr)
+        self.assertIn("no_such_module", self.read_log())
 
     def test_leftover_that_cannot_be_deleted(self):
         leftover = os.path.join(self.penv_dir + ".old", "file")
@@ -391,8 +504,7 @@ class OldCoreSurvivesTest(ScenarioTestCase):
                 self.stderr = stderr.decode()
                 self.assertNotIn("Traceback", self.stderr)
                 state = json.loads(stdout.decode())
-                self.assert_failed(process.returncode, state)
-                self.assertEqual(state["error"]["code"], "cancelled")
+                self.assert_failed(process.returncode, state, error="cancelled")
 
     @unittest.skipUnless(sys.platform == "darwin", "makes a small disk with hdiutil")
     def test_full_disk(self):
@@ -412,7 +524,7 @@ class OldCoreSurvivesTest(ScenarioTestCase):
         free = os.statvfs(disk).f_bavail * os.statvfs(disk).f_frsize
         with open(os.path.join(disk, "big-file"), "wb") as fp:
             fp.write(b"0" * max(free - 5000000, 0))
-        self.assert_failed(*self.run_script("upgrade"))
+        self.assert_failed(*self.run_script("upgrade"), error="disk-full")
 
 
 @unittest.skipIf(IS_WINDOWS, "SIGKILL of POSIX")

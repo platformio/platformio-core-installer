@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
 from unittest import mock
 
 SCRIPT = os.path.join(
@@ -66,6 +67,126 @@ def load_installer():
 
 
 installer = load_installer()
+
+NOT_FOUND = """\
+ERROR: Could not find a version that satisfies the requirement platformio (from \
+versions: none)
+ERROR: No matching distribution found for platformio
+"""
+RETRY = (
+    "WARNING: Retrying (Retry(total=0, connect=None, read=None, redirect=None, "
+    "status=None)) after connection broken by '%s': /simple/platformio/\n"
+)
+# The code, a part of the message, and what pip or the system says. The texts of pip
+# are from the versions 26.3 and 23.0.1.
+FAILURES = [
+    (
+        "network",
+        "cannot reach pypi.org",
+        RETRY
+        % (
+            "NameResolutionError(\"HTTPSConnection(host='pypi.org', port=443): Failed "
+            "to resolve 'pypi.org' ([Errno -3] Temporary failure in name resolution)\")"
+        )
+        + NOT_FOUND,
+    ),
+    (
+        "network",
+        "cannot reach",
+        RETRY
+        % (
+            "NewConnectionError('<pip._vendor.urllib3.connection.HTTPSConnection "
+            "object at 0x7fcd124d2610>: Failed to establish a new connection: "
+            "[Errno -3] Temporary failure in name resolution')"
+        )
+        + NOT_FOUND,
+    ),
+    (
+        "network",
+        "cannot reach 127.0.0.1",
+        RETRY
+        % (
+            "NewConnectionError(\"HTTPSConnection(host='127.0.0.1', port=9): Failed to "
+            'establish a new connection: [Errno 111] Connection refused")'
+        )
+        + NOT_FOUND,
+    ),
+    (
+        "network",
+        "damaged",
+        "ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE.",
+    ),
+    (
+        "proxy",
+        "login",
+        RETRY
+        % ("OSError('Tunnel connection failed: 407 Proxy Authentication Required')")
+        + NOT_FOUND,
+    ),
+    (
+        "proxy",
+        "SOCKS",
+        "ERROR: Could not install packages due to an OSError: Missing dependencies "
+        "for SOCKS support.\n",
+    ),
+    (
+        "certificate",
+        "localhost",
+        "Looking in indexes: https://localhost:18443/simple\n"
+        "Could not fetch URL https://localhost:18443/simple/platformio/: There was a "
+        "problem confirming the ssl certificate: [SSL: CERTIFICATE_VERIFY_FAILED] "
+        "certificate verify failed: self-signed certificate (_ssl.c:1035) - skipping\n"
+        + NOT_FOUND,
+    ),
+    (
+        "certificate",
+        "localhost",
+        # Since version 24.2, pip asks macOS and Windows
+        "Looking in indexes: https://localhost:55014/simple\n"
+        + RETRY
+        % (
+            "SSLError(SSLCertVerificationError('\u201clocalhost\u201d certificate is not "
+            "trusted'))"
+        )
+        + NOT_FOUND,
+    ),
+    (
+        "certificate",
+        "",
+        "ERROR: Could not install packages due to an OSError: Could not find a "
+        "suitable TLS CA certificate bundle, invalid path: /no/file\n",
+    ),
+    (
+        "package",
+        "127.0.0.1:18080",
+        "Using pip 26.3 from /home/anna/v/lib/python3.13/site-packages/pip\n"
+        "Looking in indexes: http://127.0.0.1:18080/simple\n" + NOT_FOUND,
+    ),
+    (
+        "package",
+        "platformio==99.0.0",
+        RETRY % "ReadTimeoutError('one bad moment')"
+        + "ERROR: Could not find a version that satisfies the requirement "
+        "platformio==99.0.0 (from versions: 0.10.2, 6.2.0)\n"
+        "ERROR: No matching distribution found for platformio==99.0.0\n",
+    ),
+    (
+        "disk-full",
+        "",
+        "Downloading requests-2.34.2-py3-none-any.whl (407 kB)\n"
+        "ERROR: Could not install packages due to an OSError: [Errno 28] No space "
+        "left on device\n",
+    ),
+    ("disk-full", "", "[WinError 112] Es steht nicht genug Speicherplatz bereit"),
+    ("permission", "", "Error: [Errno 13] Permission denied: '/home/anna/ro'"),
+    ("permission", "", "[Errno 30] Read-only file system: '/ro'"),
+    ("permission", "", "[WinError 5] Zugriff verweigert: 'C:\\\\x'"),
+    ("in-use", "", "[WinError 32] The process cannot access the file"),
+    ("blocked", "", "[WinError 4551] An Application Control policy has blocked this"),
+    ("blocked", "", "[WinError 1260] blocked by group policy"),
+    ("blocked", "", "[WinError 225] virus or potentially unwanted software"),
+    ("internal", "surprise", "first line\nERROR: surprise\n"),
+]
 
 
 def snapshot(folder):
@@ -426,7 +547,8 @@ class FailureTest(InstallerTestCase):
             "error: cannot reach pypi.org (network)\n"
             "PlatformIO Core 6.2.0 still works. Nothing changed.\n"
             "Next: Wait.\n"
-            "Help: https://go.piolabs.com/install/network\n",
+            "Help: https://go.piolabs.com/install/network\n"
+            "Log: %s\n" % os.path.join(self.core_dir, ".cache", "installer.log"),
         )
 
     def test_json(self):
@@ -462,10 +584,53 @@ class FailureTest(InstallerTestCase):
         self.assertNotIn("Traceback", stderr)
 
     def test_unknown_error(self):
-        code, stdout, stderr = self.fail(ValueError("surprise"), "--json")
+        error = ValueError("surprise in %s https://anna:secret@example.com" % self.home)
+        code, stdout, stderr = self.fail(error, "--json")
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(stdout)["error"]["code"], "internal")
         self.assertNotIn("Traceback", stderr)
+        self.assertNotIn("secret", stdout + stderr)
+        path = os.path.join(self.core_dir, ".cache", "installer.log")
+        self.assertIn("Log: %s\n" % path, stderr)
+        with open(path) as fp:
+            log = fp.read()
+        self.assertIn("Traceback", log)
+        self.assertIn("ValueError: surprise in ~", log)
+        self.assertNotIn("secret", log)
+        self.assertNotIn(self.home, log)
+        # The text for GitHub
+        link = re.search(
+            r"^Report: (https://github\.com/platformio/platformio-core-installer"
+            r"/issues/new\?\S+)$",
+            stderr,
+            re.MULTILINE,
+        ).group(1)
+        self.assertLess(len(link), 4000)
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(link).query)
+        body = query["body"][0]
+        for text in ("internal", "2.0.0", platform.python_version(), "ValueError"):
+            self.assertIn(text, body)
+        self.assertNotIn("secret", body)
+        self.assertNotIn(self.home, body)
+
+    def test_known_error_of_the_system(self):
+        stderr = self.fail(OSError(28, "Kein Platz", "/x"))[2]
+        self.assertIn("error: the disk is full (disk-full)\n", stderr)
+        stderr = self.fail(installer.explain("ERROR: surprise"))[2]
+        self.assertIn("error: surprise (internal)\n", stderr)
+
+    def test_only_unknown_errors_ask_for_a_report(self):
+        for code in installer.HINTS:
+            error = installer.InstallerError(code, "message")
+            stderr = self.fail(error)[2]
+            with self.subTest(code=code):
+                self.assertEqual("Report: " in stderr, code in ("core", "internal"))
+                self.assertIn("(%s)\n" % code, stderr)
+                self.assertEqual(stderr.count("Next: "), 1)
+                self.assertIn(
+                    "Help: https://go.piolabs.com/install/%s\n" % code, stderr
+                )
+                self.assertIsNone(re.search(r"[^\x00-\x7f]", stderr))
 
 
 def python_info(version=(3, 12, 1), **changes):
@@ -881,6 +1046,213 @@ class RemoveTreeTest(InstallerTestCase):
         self.assertFalse(os.path.lexists(tree))
         self.assertTrue(os.path.isfile(os.path.join(outside, "file")))
         installer.remove_tree(tree)
+
+
+class ExplainTest(unittest.TestCase):
+    def test_texts(self):
+        for code, part, text in FAILURES:
+            with self.subTest(text=text):
+                error = installer.explain(text)
+                self.assertEqual(error.code, code)
+                self.assertIn(part, error.message)
+                self.assertTrue(error.message)
+                self.assertTrue(error.hint)
+                self.assertNotIn("\n", error.message + error.hint)
+
+    def test_errors_of_the_system(self):
+        self.assertEqual(
+            installer.explain(str(OSError(28, "Kein Platz", "/x"))).code, "disk-full"
+        )
+        self.assertEqual(
+            installer.explain(str(PermissionError(13, "Nein", "/x"))).code,
+            "permission",
+        )
+
+    def test_each_code_has_one_next_step(self):
+        self.assertEqual(
+            set(installer.HINTS),
+            set(
+                "python system sudo busy in-use permission disk-full network proxy "
+                "certificate package blocked core internal cancelled".split()
+            ),
+        )
+
+    def test_login_of_the_index_stays_secret(self):
+        error = installer.explain(
+            "Looking in indexes: https://anna:secret@example.com/simple\n" + NOT_FOUND
+        )
+        self.assertIn("example.com", error.message)
+        self.assertNotIn("secret", error.message)
+        self.assertNotIn("anna", error.message)
+
+
+class CleanTest(InstallerTestCase):
+    def test_home(self):
+        home = os.path.join(self.home, "J\u00f6rg")
+        os.environ["HOME"] = os.environ["USERPROFILE"] = home
+        for text in (
+            "File '%s/x'" % home,
+            "File %r" % (home + "/x"),
+            "File %a" % (home + "/x"),
+            "file://%s/x" % home.replace("\u00f6", "%C3%B6"),
+        ):
+            with self.subTest(text=text):
+                cleaned = installer.clean(text)
+                self.assertIn("~/x", cleaned)
+                self.assertNotIn("rg", cleaned)
+        self.assertEqual(installer.clean(home + "/a:" + home), "~/a:~")
+
+    def test_other_homes(self):
+        for text in (
+            "/home/anna/x",
+            "/Users/anna/x",
+            "C:\\Users\\Anna Lena\\x",
+            "c:\\\\users\\\\ANNA~1\\\\x",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(installer.clean(text).startswith("~"))
+                self.assertNotIn("anna", installer.clean(text).lower())
+
+    def test_home_of_root_and_no_home(self):
+        for home, text, cleaned in (
+            ("/", "/usr/bin/python3", "/usr/bin/python3"),
+            ("/root", "/root/x /rootfs", "~/x /rootfs"),
+        ):
+            os.environ["HOME"] = os.environ["USERPROFILE"] = home
+            self.assertEqual(installer.clean(text), cleaned)
+
+    def test_logins(self):
+        for text in (
+            "https://anna:secret@example.com/simple",
+            "https://token-secret@example.com/simple",
+            "http://anna:p@secret@example.com:8080/",
+            "proxy anna:secret@example.com:8080",
+        ):
+            with self.subTest(text=text):
+                cleaned = installer.clean(text)
+                self.assertNotIn("secret", cleaned)
+                self.assertNotIn("anna", cleaned)
+                self.assertIn("example.com", cleaned)
+        for text in ("https://example.com/a@b", "python@3.15", "no login here: a, b"):
+            self.assertEqual(installer.clean(text), text)
+
+
+class LogTest(InstallerTestCase):
+    def test_new_and_clean_at_each_run(self):
+        log = installer.Log()
+        path = os.path.join(self.core_dir, ".cache", "installer.log")
+        log.write("before the file is open, in " + self.home)
+        log.open(self.core_dir)
+        log.write("https://anna:secret@example.com")
+        with open(path) as fp:
+            text = fp.read()
+        self.assertIn("before the file is open, in ~", text)
+        self.assertNotIn("secret", text)
+        log.close()
+        log = installer.Log()
+        log.open(self.core_dir)
+        log.close()
+        self.assertEqual(os.path.getsize(path), 0)
+
+    def test_a_log_that_cannot_be_written_is_no_error(self):
+        with open(self.core_dir, "w"):
+            pass
+        log = installer.Log()
+        log.open(self.core_dir)
+        log.write("text")
+        self.assertIsNone(log.path)
+        self.assertEqual(log.lines, ["text"])
+
+
+class StepTest(InstallerTestCase):
+    def run_step(self, code, verbose):
+        stderr = io.StringIO()
+        log = installer.Log(verbose)
+        with mock.patch.object(installer, "LOG", log), tempfile.TemporaryFile() as lock:
+            with contextlib.redirect_stderr(stderr):
+                installer.run_step([sys.executable, "-c", code], lock)
+        return stderr.getvalue(), "\n".join(log.lines)
+
+    def test_output(self):
+        code = "print('see https://anna:secret@example.com')"
+        shown, log = self.run_step(code, verbose=False)
+        self.assertEqual(shown, "")
+        self.assertIn("see https://example.com", log)
+        shown, log = self.run_step(code, verbose=True)
+        self.assertIn("see https://example.com", shown)
+        self.assertNotIn("secret", shown + log)
+
+    def test_failure(self):
+        with self.assertRaises(installer.InstallerError) as context:
+            self.run_step("raise SystemExit('[Errno 28] voll')", verbose=False)
+        self.assertEqual(context.exception.code, "disk-full")
+
+
+class ChecksTest(InstallerTestCase):
+    def assert_refused(self, code, *texts):
+        with self.assertRaises(installer.InstallerError) as context:
+            installer.check_before_change(self.core_dir)
+        self.assertEqual(context.exception.code, code)
+        for text in texts:
+            self.assertIn(text, context.exception.message + context.exception.hint)
+
+    def test_good(self):
+        installer.check_before_change(self.core_dir)
+        self.assertFalse(os.path.exists(self.core_dir))
+
+    def test_system(self):
+        for name in ("android", "cygwin", "msys"):
+            with mock.patch.object(installer.sys, "platform", name):
+                self.assert_refused("system")
+        with mock.patch.object(
+            installer.sys, "getandroidapilevel", lambda: 30, create=True
+        ):
+            self.assert_refused("system")
+        for native, refused in ((None, True), ("AMD64", False)):
+            env = {"PROCESSOR_ARCHITECTURE": "x86"}
+            if native:  # a 32-bit Python on a 64-bit Windows
+                env["PROCESSOR_ARCHITEW6432"] = native
+            with mock.patch.object(installer, "IS_WINDOWS", True):
+                with mock.patch.dict(os.environ, env):
+                    if refused:
+                        self.assert_refused("system")
+                    else:
+                        installer.check_system()
+
+    @unittest.skipIf(os.name == "nt", "there is no sudo")
+    def test_sudo(self):
+        def refused(user, sudo_uid, owner, core_dir):
+            env = {"SUDO_UID": sudo_uid} if sudo_uid else {}
+            with mock.patch.object(installer.os, "geteuid", lambda: user):
+                with mock.patch.dict(os.environ, env):
+                    if not sudo_uid:
+                        os.environ.pop("SUDO_UID", None)
+                    with mock.patch.object(installer, "get_owner", lambda _: owner):
+                        try:
+                            installer.check_sudo(core_dir)
+                        except installer.InstallerError as exc:
+                            self.assertEqual(exc.code, "sudo")
+                            return True
+            return False
+
+        self.assertTrue(refused(0, "1000", 1000, self.core_dir))
+        # a normal user; root in a container; root in its own home; another folder
+        self.assertFalse(refused(1000, None, 1000, self.core_dir))
+        self.assertFalse(refused(0, None, 1001, self.core_dir))
+        self.assertFalse(refused(0, "1000", 0, self.core_dir))
+        self.assertFalse(refused(0, "1000", 1000, "/opt/platformio"))
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "root may write everywhere")
+    def test_no_right_to_write(self):
+        os.makedirs(self.penv_dir)
+        for path in (self.penv_dir, self.core_dir, self.home):
+            if path == self.home:
+                shutil.rmtree(self.core_dir)
+            os.chmod(path, 0o555)
+            try:
+                self.assert_refused("permission", path)
+            finally:
+                os.chmod(path, 0o755)
 
 
 class OutputTest(InstallerTestCase):

@@ -3,10 +3,12 @@
 Run it by hand with: python tests/package_index.py FOLDER
 """
 
+import base64
 import hashlib
 import http.server
 import os
 import re
+import ssl
 import sys
 import threading
 import zipfile
@@ -20,11 +22,15 @@ class PackageIndex:
     silent       no answer until the server stops
     wrong-file   the files are not what their SHA-256 says
     hold-files   the files wait until release() is called
+
+    It is also a proxy for the host "index.test". With a login, like "anna:secret",
+    it refuses everybody else. A tunnel, for https, only checks the login.
     """
 
-    def __init__(self, folder):
+    def __init__(self, folder, certificate=None):
         self.folder = folder
         self.mode = "ok"
+        self.proxy_login = None
         self.requests = []
         self.file_requested = threading.Event()
         self.released = threading.Event()
@@ -36,6 +42,9 @@ class PackageIndex:
                     index.answer(self)
                 except OSError:
                     pass  # the installer was stopped in the middle
+
+            def do_CONNECT(self):  # pylint: disable=invalid-name
+                self.send_error(502 if index.is_welcome(self) else 407)
 
             def log_message(self, *_):  # pylint: disable=arguments-differ
                 pass
@@ -53,11 +62,21 @@ class PackageIndex:
             def handle_request_in_thread(self, request, client_address):
                 try:
                     self.finish_request(request, client_address)
+                except OSError:
+                    pass  # pip did not accept the certificate
                 finally:
                     self.shutdown_request(request)
 
         self.server = Server(("127.0.0.1", 0), Handler)
-        self.url = "http://127.0.0.1:%d/simple" % self.server.server_port
+        self.address = "127.0.0.1:%d" % self.server.server_port
+        self.url = "http://%s/simple" % self.address
+        if certificate:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(certificate)
+            self.server.socket = context.wrap_socket(
+                self.server.socket, server_side=True
+            )
+            self.url = "https://localhost:%d/simple" % self.server.server_port
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 
     def __enter__(self):
@@ -72,8 +91,19 @@ class PackageIndex:
     def release(self):
         self.released.set()
 
+    def is_welcome(self, request):
+        if not self.proxy_login:
+            return True
+        login = base64.b64encode(self.proxy_login.encode()).decode()
+        return request.headers.get("Proxy-Authorization") == "Basic " + login
+
     def answer(self, request):
         self.requests.append(request.path)
+        if request.path.startswith("http://index.test/"):
+            if not self.is_welcome(request):
+                request.send_error(407)
+                return
+            request.path = request.path[len("http://index.test") :]
         if self.mode == "silent":
             self.released.wait()
             return
