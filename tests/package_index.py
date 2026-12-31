@@ -21,7 +21,7 @@ class PackageIndex:
     forbidden    every answer is 403
     silent       no answer until the server stops
     wrong-file   the files are not what their SHA-256 says
-    hold-files   the files wait until release() is called
+    hold-files   the files wait until release() is called, but not pip itself
 
     It is also a proxy for the host "index.test". With a login, like "anna:secret",
     it refuses everybody else. A tunnel, for https, only checks the login.
@@ -159,9 +159,10 @@ class PackageIndex:
     def file(self, name):
         if not os.path.isfile(os.path.join(self.folder, name)):
             return None
-        self.file_requested.set()
-        if self.mode == "hold-files":
-            self.released.wait()
+        if not name.startswith("pip-"):
+            self.file_requested.set()
+            if self.mode == "hold-files":
+                self.released.wait()
         return b"wrong" if self.mode == "wrong-file" else self.read(name)
 
     def read(self, name):

@@ -64,10 +64,13 @@ jobs:
         run: $PYTHON -c "import sys; print(sys.version, sys.executable)"
       - name: Fast tests
         run: $PYTHON -m unittest -v tests/test_fast.py
+      # The scenarios tell more about a failure, so they also run after one
       - name: Download the real packages
+        if: ${{ !cancelled() }}
         run: |
           $PYTHON -m pip download --only-binary=:all: -d "$RUNNER_TEMP/packages" platformio pip
       - name: Scenarios
+        if: ${{ !cancelled() }}
         run: INSTALLER_TEST_PACKAGES="$RUNNER_TEMP/packages" $PYTHON -m unittest -v tests/test_scenarios.py
 
   macos:
@@ -108,7 +111,7 @@ jobs:
           FROM python:3.6-slim-bullseye@sha256:2cfebc27956e6a55f78606864d91fe527696f9e32a724e6f9702b5f9602d0474 AS old
           FROM python:3.13-slim-bullseye@sha256:e98b521460ee75bca92175c16247bdf7275637a8faaeb2bcfa19d879ae5c4b9a
           COPY --from=old /usr/local /opt/old
-          ENV LD_LIBRARY_PATH=/opt/old/lib PYTHONDONTWRITEBYTECODE=1
+          ENV LANG=C.UTF-8 LD_LIBRARY_PATH=/opt/old/lib PYTHONDONTWRITEBYTECODE=1
           END
       - name: Fast tests
         run: docker run --rm -v "$PWD:/repo:ro" -w /repo two-pythons /opt/old/bin/python3.6 -m unittest -v tests/test_fast.py

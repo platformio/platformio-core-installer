@@ -78,6 +78,11 @@ class ScenarioTestCase(unittest.TestCase):
         os.mkdir(self.home)
         self.packages = os.path.join(self.home, "packages")
         os.mkdir(self.packages)
+        if not RUNNING_PYTHON["ensurepip"] and PACKAGES:
+            # Without ensurepip, as on Debian, pip comes from the index too
+            for name in os.listdir(PACKAGES):
+                if name.startswith("pip-"):
+                    shutil.copy(os.path.join(PACKAGES, name), self.packages)
         self.index = PackageIndex(self.packages)
         self.index.__enter__()
         self.addCleanup(self.index.__exit__)
@@ -373,7 +378,8 @@ class InstallationTest(ScenarioTestCase):
             self.assertEqual(process.returncode, 0, stderr)
             self.assertEqual(json.loads(stdout.decode())["status"], "ready")
         self.assertEqual(
-            len([path for path in self.index.requests if "/files/" in path]), 1
+            len([path for path in self.index.requests if "/files/platformio" in path]),
+            1,
         )
         self.assert_core("1.0.0")
 
@@ -597,7 +603,8 @@ class BlockedTest(ScenarioTestCase):
         self.set_core_dir(os.path.dirname(os.path.dirname(os.path.dirname(BLOCKED))))
         self.addCleanup(installer.remove_tree, self.core_dir)
         self.add_core("1.0.0")
-        state = self.install()
+        code, state = self.run_script()
+        self.assertEqual((code, state["status"], state["error"]), (0, "ready", None))
         with self.assertRaises(OSError) as context:
             subprocess.call([BLOCKED, "--version"])
         self.assertEqual(context.exception.winerror, 4551)
@@ -606,7 +613,7 @@ class BlockedTest(ScenarioTestCase):
         self.assertEqual(self.run_script("status")[0], 0)
         # A blocked pio.exe is no reason to install again
         before = self.penv_id()
-        self.install()
+        self.assertEqual(self.run_script()[0], 0)
         self.assertEqual(self.penv_id(), before)
 
 
@@ -741,6 +748,10 @@ class RealPackagesTest(ScenarioTestCase):
         self.assertEqual((code, state["status"]), (1, "ready"))
         self.assertEqual(state["error"]["code"], "network")
 
+    @unittest.skipUnless(
+        RUNNING_PYTHON and RUNNING_PYTHON["ensurepip"],
+        "without ensurepip, version 1.2.2 downloads files from the internet",
+    )
     def test_installer_1_2_2(self):
         old_script = os.path.join(self.home, "get-platformio-1.2.2.py")
         with open(old_script, "wb") as fp:

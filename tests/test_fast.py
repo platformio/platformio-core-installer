@@ -10,6 +10,7 @@ import io
 import json
 import ntpath
 import os
+import pathlib
 import platform
 import re
 import shutil
@@ -936,6 +937,7 @@ class HandOverTest(InstallerTestCase):
         self.assertIn("is ready", stdout)
         choose_python.assert_not_called()
 
+    @unittest.skipIf(os.name == "nt", "too long for a command line of Windows")
     def test_without_a_file(self):
         """python -c "$(curl ...)" works, but cannot start the file again"""
         with open(SCRIPT) as fp:
@@ -1096,7 +1098,7 @@ class CleanTest(InstallerTestCase):
             "File '%s/x'" % home,
             "File %r" % (home + "/x"),
             "File %a" % (home + "/x"),
-            "file://%s/x" % home.replace("\u00f6", "%C3%B6"),
+            pathlib.Path(home, "x").as_uri(),
         ):
             with self.subTest(text=text):
                 cleaned = installer.clean(text)

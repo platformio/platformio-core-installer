@@ -240,7 +240,7 @@ def clean(text):
         forms |= {repr(form)[1:-1] for form in forms} | {
             ascii(form)[1:-1] for form in forms
         }
-        forms.add(urllib.parse.quote(home))
+        forms.add(urllib.parse.quote(home.replace(os.sep, "/"), safe="/:"))
         for form in sorted(forms, key=len, reverse=True):
             flags = re.IGNORECASE if IS_WINDOWS else 0
             text = re.sub(re.escape(form) + r"(?![\w-])", "~", text, flags=flags)
