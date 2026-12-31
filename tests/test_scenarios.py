@@ -43,6 +43,8 @@ spec = importlib.util.spec_from_file_location("get_platformio", %r)
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 def die(*args, **kwargs):
+    if os.name == "nt":
+        os._exit(9)  # like a kill: nothing cleans up
     os.kill(os.getpid(), signal.SIGKILL)
 %%s
 sys.exit(m.main(sys.argv[1:]))
@@ -140,7 +142,7 @@ class ScenarioTestCase(unittest.TestCase):
             env=self.env,
             cwd=self.home,
         )
-        self.stderr = process.stderr.decode("utf-8", "replace")
+        self.stderr = process.stderr.decode("utf-8", "replace").replace("\r\n", "\n")
         # The address of the report holds the end of the log
         self.assertNotIn("Traceback", self.stderr.split("\nReport: ")[0])
         self.assert_nothing_secret(self.stderr + process.stdout.decode())
@@ -292,11 +294,13 @@ class InstallationTest(ScenarioTestCase):
 
     def test_folder_names(self):
         self.add_core("1.0.0", "2.0.0")
+        # Windows starts no program with a path of more than 260 letters
+        count = 5 if IS_WINDOWS else 20
         for name in (
             "with space",
             "J\u00f6rg",
             "\u0418\u0432\u0430\u043d",
-            os.path.join("long" * 20, "path" * 20),
+            os.path.join("long" * count, "path" * count),
         ):
             with self.subTest(name=name):
                 self.set_core_dir(os.path.join(self.home, name, ".platformio"))
@@ -310,6 +314,7 @@ class InstallationTest(ScenarioTestCase):
     def test_folder_in_the_root_of_the_disk(self):
         self.add_core("1.0.0")
         self.env["USERPROFILE"] = "C:\\Users\\J\u00f6rg"
+        self.set_core_dir("C:\\.platformio")
         del self.env["PLATFORMIO_CORE_DIR"]
         self.addCleanup(installer.remove_tree, "C:\\.platformio")
         self.run_script("status")
@@ -328,7 +333,8 @@ class InstallationTest(ScenarioTestCase):
             "    return real(state)\n"
             "m.check_launcher = check"
         )
-        state = self.install(patch=patch)
+        code, state = self.run_script(patch=patch)
+        self.assertEqual((code, state["status"], state["error"]), (0, "ready", None))
         self.assertIn("WinError", state["warning"])
         self.assertIn("-m platformio", state["warning"])
         self.assertEqual(subprocess.call(state["command"], env=self.env), 0)
@@ -406,7 +412,9 @@ class OldCoreSurvivesTest(ScenarioTestCase):
     def test_no_network(self):
         self.env["PIP_INDEX_URL"] = "http://127.0.0.1:9/simple"
         self.assert_failed(*self.run_script("upgrade"), error="network")
-        self.assertIn("Retrying", self.read_log())
+        # Without ensurepip, the installer itself asks the index for pip
+        text = "Retrying" if RUNNING_PYTHON["ensurepip"] else "127.0.0.1:9/simple/pip/"
+        self.assertIn(text, self.read_log())
         self.assertNotIn("Retrying", self.stderr)
 
     def test_silent_index(self):
@@ -617,7 +625,6 @@ class BlockedTest(ScenarioTestCase):
         self.assertEqual(self.penv_id(), before)
 
 
-@unittest.skipIf(IS_WINDOWS, "SIGKILL of POSIX")
 class KillTest(ScenarioTestCase):
     """After "kill -9" at any moment, the next run brings a working Core back"""
 
@@ -636,7 +643,8 @@ class KillTest(ScenarioTestCase):
             env=self.env,
             cwd=self.home,
         )
-        self.assertEqual(process.returncode, -signal.SIGKILL, process.stderr)
+        killed = 9 if IS_WINDOWS else -signal.SIGKILL
+        self.assertEqual(process.returncode, killed, process.stderr)
 
     def assert_next_run_repairs(self, version="1.0.0", status="broken"):
         self.assertEqual(self.run_script("status")[1]["status"], status)
@@ -655,8 +663,28 @@ class KillTest(ScenarioTestCase):
         self.wait_for(lambda: os.path.lexists(config))
         process.kill()
         process.wait()
+        if IS_WINDOWS:
+            time.sleep(5)  # the program that creates the environment goes on alone
         self.assert_next_run_repairs()
 
+    @unittest.skipUnless(IS_WINDOWS, "on other systems, pip still has the lock")
+    def test_while_pip_works_and_goes_on_alone_on_windows(self):
+        self.index.mode = "hold-files"
+        self.index.file_requested.clear()
+        process = self.popen("upgrade")
+        self.assertTrue(self.index.file_requested.wait(60))
+        process.kill()
+        process.wait()
+        self.env["PIP_INDEX_URL"] = "http://127.0.0.1:9/simple"
+        # Nobody can delete the running python.exe, so the old Core has to wait
+        code, state = self.run_script()
+        self.assertEqual((code, state["error"]["code"]), (1, "in-use"), self.stderr)
+        self.assertTrue(os.path.isdir(self.penv_dir + ".old"))
+        self.index.release()
+        self.wait_for(lambda: self.run_script()[0] == 0)
+        self.assert_core("1.0.0")
+
+    @unittest.skipIf(IS_WINDOWS, "a lock of Windows ends with the installer")
     def test_while_pip_works_and_goes_on_alone(self):
         self.index.mode = "hold-files"
         self.index.file_requested.clear()
@@ -697,7 +725,7 @@ class KillTest(ScenarioTestCase):
             "real = m.remove_tree\n"
             "def half(path):\n"
             "    if path.endswith('.old'):\n"
-            "        real(os.path.join(path, 'bin'))\n"
+            "        real(m.get_bin_dir(path))\n"
             "        die()\n"
             "    real(path)\n"
             "m.remove_tree = half"
@@ -712,7 +740,7 @@ class KillTest(ScenarioTestCase):
             "real = m.remove_tree\n"
             "def half(path):\n"
             "    if not path.endswith('.old'):\n"
-            "        real(os.path.join(path, 'bin'))\n"
+            "        real(m.get_bin_dir(path))\n"
             "        die()\n"
             "    real(path)\n"
             "m.remove_tree = half"
@@ -737,6 +765,7 @@ class RealPackagesTest(ScenarioTestCase):
         self.assertTrue(re.match(r"\d+\.\d+\.\d+", version))
         self.assertEqual(self.install("upgrade")["core_version"], version)
 
+    @unittest.skipIf(IS_WINDOWS, "only Linux has a Python without ensurepip")
     def test_python_without_ensurepip(self):
         patch = (
             "m.PROBE_CODE = m.PROBE_CODE.replace(\"find_spec('ensurepip')\", 'None')"

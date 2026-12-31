@@ -1120,6 +1120,10 @@ def fetch(url):
     proxy = read_pip_option("proxy")
     if proxy:
         handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    elif address.hostname and not urllib.request.proxy_bypass(address.hostname):
+        proxy = urllib.request.getproxies().get(address.scheme)
+    if proxy and proxy.lower().startswith("socks"):
+        raise explain("SOCKS")
     try:
         cert = read_pip_option("cert")
         if cert:

@@ -1019,6 +1019,14 @@ class PipTest(InstallerTestCase):
             os.environ["PIP_INDEX_URL"] = "https://b/simple"
             self.assertEqual(installer.read_pip_option("index-url"), "https://b/simple")
 
+    def test_socks_proxy(self):
+        """pip says it, but this download works without pip"""
+        for name in ("HTTPS_PROXY", "PIP_PROXY"):
+            with mock.patch.dict(os.environ, {name: "socks5://127.0.0.1:9"}):
+                with self.assertRaises(installer.InstallerError) as context:
+                    installer.fetch("https://index.test/simple/pip/")
+            self.assertEqual(context.exception.code, "proxy")
+
     def test_development_version(self):
         self.assertEqual(installer.core_requirement(None), "platformio")
         self.assertEqual(installer.core_requirement("7.0.0"), "platformio==7.0.0")
