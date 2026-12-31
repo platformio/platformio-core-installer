@@ -194,7 +194,9 @@ class InstallationTest(ScenarioTestCase):
         self.add_core("1.0.0")
         self.assertEqual(self.run_script("status")[1]["status"], "missing")
         self.assertFalse(os.path.exists(self.core_dir))
-        self.assertEqual(self.install()["core_version"], "1.0.0")
+        state = self.install()
+        self.assertEqual(state["core_version"], "1.0.0")
+        self.assertIsNone(state["warning"])
         self.assertIn("Creating the environment with Python", self.stderr)
         self.assertIn("Installing PlatformIO Core", self.stderr)
         self.assertEqual(self.run_script("status")[0], 0)
@@ -293,6 +295,36 @@ class InstallationTest(ScenarioTestCase):
                 self.set_core_dir(os.path.join(self.home, name, ".platformio"))
                 self.install("--core-version", "1.0.0")
                 self.assertEqual(self.install("upgrade")["core_version"], "2.0.0")
+
+    @unittest.skipUnless(
+        IS_WINDOWS and os.environ.get("CI") and not os.path.exists("C:\\.platformio"),
+        "creates C:\\.platformio, so only on a Windows computer of the CI",
+    )
+    def test_folder_in_the_root_of_the_disk(self):
+        self.add_core("1.0.0")
+        self.env["USERPROFILE"] = "C:\\Users\\J\u00f6rg"
+        del self.env["PLATFORMIO_CORE_DIR"]
+        self.addCleanup(installer.remove_tree, "C:\\.platformio")
+        self.run_script("status")
+        self.assertFalse(os.path.exists("C:\\.platformio"))
+        self.assertEqual(self.install()["core_dir"], "C:\\.platformio")
+        self.assertEqual(self.run_script("status")[1]["status"], "ready")
+
+    @unittest.skipUnless(IS_WINDOWS, "only Windows has pio.exe")
+    def test_pio_exe_that_does_not_start(self):
+        self.add_core("1.0.0")
+        patch = (
+            "real = m.check_launcher\n"
+            "def check(state):\n"
+            "    with open(m.get_program(state['penv_dir'], 'pio'), 'w') as fp:\n"
+            "        fp.write('not a program')\n"
+            "    return real(state)\n"
+            "m.check_launcher = check"
+        )
+        state = self.install(patch=patch)
+        self.assertIn("WinError", state["warning"])
+        self.assertIn("-m platformio", state["warning"])
+        self.assertEqual(subprocess.call(state["command"], env=self.env), 0)
 
     def test_settings_that_send_packages_elsewhere(self):
         self.add_core("1.0.0")
@@ -451,6 +483,14 @@ class OldCoreSurvivesTest(ScenarioTestCase):
         self.addCleanup(os.chmod, self.core_dir, 0o755)
         self.assert_failed(*self.run_script("upgrade"), error="permission")
         self.assertEqual(self.penv_id(), before)
+
+    @unittest.skipUnless(IS_WINDOWS, "only Windows holds open files")
+    def test_open_file(self):
+        before = self.penv_id()
+        with open(os.path.join(self.penv_dir, "state.json")):
+            self.assert_failed(*self.run_script("upgrade"), error="in-use")
+            self.assertEqual(self.penv_id(), before)
+        self.assertEqual(self.install("upgrade")["core_version"], "2.0.0")
 
     def test_another_installer_works_too_long(self):
         self.index.mode = "hold-files"

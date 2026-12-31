@@ -8,10 +8,12 @@ import contextlib
 import importlib.util
 import io
 import json
+import ntpath
 import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1255,7 +1257,271 @@ class ChecksTest(InstallerTestCase):
                 os.chmod(path, 0o755)
 
 
+def windows_error(number, kind=OSError):
+    """An error as Windows gives it, also on other systems"""
+    exc = kind("[WinError %d] Zugriff verweigert" % number)
+    exc.winerror = number
+    return exc
+
+
+class WindowsCoreDirTest(InstallerTestCase):
+    """The folder in the root of the disk, for user names with special letters"""
+
+    def setUp(self):
+        super().setUp()
+        self.short_dir = os.path.join(self.home, "root", ".platformio")
+        os.mkdir(os.path.dirname(self.short_dir))
+        del os.environ["PLATFORMIO_CORE_DIR"]
+        for name, value in (
+            ("IS_WINDOWS", True),
+            ("get_short_core_dir", lambda path: self.short_dir),
+        ):
+            patcher = mock.patch.object(installer, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def set_user(self, name):
+        home = os.path.join(self.home, name)
+        os.environ["USERPROFILE"] = home
+        return os.path.join(home, ".platformio")
+
+    def test_usual_name(self):
+        core_dir = self.set_user("Anna Lena")
+        self.assertEqual(installer.get_core_dir(create=True), core_dir)
+        self.assertFalse(os.path.exists(self.short_dir))
+
+    def test_existing_folder_wins(self):
+        os.mkdir(self.short_dir)
+        for name in ("Anna", "J\u00f6rg"):
+            self.set_user(name)
+            self.assertEqual(installer.get_core_dir(), self.short_dir)
+        os.environ["PLATFORMIO_CORE_DIR"] = self.core_dir
+        self.assertEqual(installer.get_core_dir(create=True), self.core_dir)
+
+    def test_special_letters(self):
+        core_dir = self.set_user("J\u00f6rg")
+        self.assertEqual(installer.get_core_dir(), core_dir)
+        self.assertFalse(os.path.exists(self.short_dir), "status changes nothing")
+        self.assertEqual(installer.get_core_dir(create=True), self.short_dir)
+        self.assertTrue(os.path.isdir(self.short_dir))
+        self.assertEqual(installer.get_core_dir(), self.short_dir)
+
+    def test_no_right_to_create_the_folder(self):
+        core_dir = self.set_user("J\u00f6rg")
+        with mock.patch.object(installer.os, "mkdir", side_effect=PermissionError):
+            self.assertEqual(installer.get_core_dir(create=True), core_dir)
+
+    def test_present_core_is_not_left_behind(self):
+        core_dir = self.set_user("J\u00f6rg")
+        for name in ("penv", "penv.old"):
+            os.makedirs(os.path.join(core_dir, name))
+            self.assertEqual(installer.get_core_dir(create=True), core_dir)
+            os.rmdir(os.path.join(core_dir, name))
+        self.assertFalse(os.path.exists(self.short_dir))
+
+    def test_only_an_installation_creates_the_folder(self):
+        core_dir = self.set_user("J\u00f6rg")
+        with mock.patch.object(installer, "run_command") as run_command:
+            run_command.return_value = ({}, [], 0)
+            self.run_main("status")
+            self.assertEqual(run_command.call_args[0][0], core_dir)
+            self.run_main()
+            self.assertEqual(run_command.call_args[0][0], self.short_dir)
+
+
+class WindowsTest(InstallerTestCase):
+    """The parts for Windows, with simulated errors, on every system"""
+
+    def setUp(self):
+        super().setUp()
+        for target, name, value in (
+            (installer, "IS_WINDOWS", True),
+            (installer.time, "sleep", mock.Mock()),
+        ):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_names_of_files(self):
+        with mock.patch.object(installer.os, "path", ntpath):
+            self.assertEqual(
+                installer.get_program("C:\\x\\penv", "pio"),
+                "C:\\x\\penv\\Scripts\\pio.exe",
+            )
+            self.assertEqual(
+                installer.get_short_core_dir("D:\\Users\\J\u00f6rg\\.platformio"),
+                "D:\\.platformio",
+            )
+
+    def test_the_same_python_in_other_letters(self):
+        first = python_info(base_prefix="C:\\Python313")
+        second = python_info(base_prefix="c:\\python313")
+        with mock.patch.object(installer.os, "path", ntpath):
+            self.assertTrue(installer.is_same_python(first, second))
+
+    def test_configuration_of_pip(self):
+        for is_windows, name in ((True, "pip.ini"), (False, "pip.conf")):
+            penv_dir = os.path.join(self.home, name + "-test")
+            os.mkdir(penv_dir)
+            with mock.patch.object(installer, "IS_WINDOWS", is_windows):
+                with mock.patch.object(installer, "run_step"):
+                    installer.create_penv(penv_dir, python_info(ensurepip=True), None)
+            self.assertEqual(os.listdir(penv_dir), [name])
+
+    def test_antivirus_holds_a_file_for_a_moment(self):
+        os.makedirs(self.penv_dir)
+        old_dir = self.penv_dir + ".old"
+        real_rename, errors = os.rename, [windows_error(5, PermissionError)] * 3
+
+        def rename(source, target):
+            if errors:
+                raise errors.pop()
+            real_rename(source, target)
+
+        with mock.patch.object(installer.os, "rename", rename):
+            installer.insist(installer.os.rename, self.penv_dir, old_dir)
+        self.assertTrue(os.path.isdir(old_dir))
+
+    def test_old_core_comes_back_when_a_file_is_held_for_a_moment(self):
+        old_dir = self.penv_dir + ".old"
+        os.makedirs(self.penv_dir)
+        os.makedirs(os.path.join(old_dir, "good"))
+        real_rmtree, errors = shutil.rmtree, [windows_error(32, PermissionError)] * 4
+
+        def rmtree(path):
+            if errors:
+                raise errors.pop()
+            real_rmtree(path)
+
+        with mock.patch.object(installer.shutil, "rmtree", rmtree):
+            installer.bring_back(self.penv_dir, old_dir)
+        self.assertTrue(os.path.isdir(os.path.join(self.penv_dir, "good")))
+        self.assertFalse(os.path.exists(old_dir))
+
+    def test_in_use(self):
+        os.makedirs(os.path.join(self.penv_dir, "good"))
+        before = snapshot(self.home)
+        args = installer.parse_args(["upgrade"])
+        # Windows says "access denied" for a folder with an open file
+        for number in (5, 32):
+            error = windows_error(number, PermissionError)
+            with mock.patch.object(installer.os, "rename", side_effect=error):
+                with self.assertRaises(installer.InstallerError) as context:
+                    installer.replace_penv(self.core_dir, args, python_info(), None)
+            self.assertEqual(context.exception.code, "in-use")
+            self.assertIn("VS Code", context.exception.hint)
+        self.assertEqual(snapshot(self.home), before)
+
+    def test_other_systems_do_not_wait(self):
+        with mock.patch.object(installer, "IS_WINDOWS", False):
+            with self.assertRaises(FileNotFoundError):
+                installer.insist(os.rename, self.penv_dir, self.penv_dir + ".old")
+        installer.time.sleep.assert_not_called()
+
+    def test_blocked_program(self):
+        for number in (4551, 1260, 225):
+            error = windows_error(number)
+            with mock.patch.object(installer.subprocess, "Popen", side_effect=error):
+                with self.assertRaises(OSError) as context:
+                    installer.run_step(["python.exe"], None)
+            error = installer.explain_exception(context.exception)
+            self.assertEqual(error.code, "blocked")
+
+    def test_no_right_to_write_names_the_folder(self):
+        error = installer.explain_exception(PermissionError(13, "Nein", "/some/folder"))
+        self.assertEqual(error.code, "permission")
+        self.assertIn("/some/folder", error.message)
+
+    def check_launcher(self, **kwargs):
+        state = installer.read_state(self.core_dir, start_core=False)
+        with mock.patch.object(installer.subprocess, "run", **kwargs) as run:
+            warning = installer.check_launcher(state)
+        return state, warning, run
+
+    def test_launcher_that_starts(self):
+        _, warning, run = self.check_launcher()
+        self.assertIsNone(warning)
+        self.assertEqual(
+            run.call_args[0][0],
+            [os.path.join(self.penv_dir, "Scripts", "pio.exe"), "--version"],
+        )
+
+    def test_blocked_launcher(self):
+        state, warning, _ = self.check_launcher(side_effect=windows_error(4551))
+        self.assertIn("WinError 4551", warning)
+        self.assertTrue(warning.endswith(state["python_exe"] + " -m platformio"))
+        self.assertNotIn("Zugriff", warning)
+
+    def test_slow_launcher_is_not_blocked(self):
+        error = subprocess.TimeoutExpired("pio.exe", 60)
+        self.assertIsNone(self.check_launcher(side_effect=error)[1])
+
+    def test_other_systems_do_not_start_the_launcher(self):
+        with mock.patch.object(installer, "IS_WINDOWS", False):
+            _, warning, run = self.check_launcher()
+        self.assertIsNone(warning)
+        run.assert_not_called()
+
+    def test_ctrl_break(self):
+        with mock.patch.object(signal, "SIGBREAK", signal.SIGABRT, create=True):
+            self.assertIn(signal.SIGABRT, load_installer().STOP_SIGNALS)
+
+
+class WarningTest(InstallerTestCase):
+    """Core is ready, but Windows blocks pio.exe"""
+
+    def upgrade(self, *args):
+        self.create_penv()
+        with mock.patch.object(installer, "replace_penv"), mock.patch.object(
+            installer, "choose_python"
+        ), mock.patch.object(installer, "hand_over"), mock.patch.object(
+            installer, "check_launcher", return_value="pio.exe is blocked"
+        ):
+            return self.run_main("upgrade", *args)
+
+    def test_text(self):
+        code, stdout, stderr = self.upgrade()
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "warning: pio.exe is blocked\n")
+        self.assertEqual(
+            stdout,
+            "PlatformIO Core 6.2.0 is ready.\n"
+            "Run it with: %s -m platformio\n" % self.python_exe,
+        )
+
+    def test_json(self):
+        code, stdout, _ = self.upgrade("--json")
+        state = json.loads(stdout)
+        self.assertEqual((code, state["status"]), (0, "ready"))
+        self.assertEqual(state["warning"], "pio.exe is blocked")
+        self.assertIsNone(state["error"])
+
+
 class OutputTest(InstallerTestCase):
+    def test_code_pages(self):
+        """Windows programs get the output in the code page of the system"""
+        name = "J\u00f6rg \u0418\u0432\u0430\u043d \u5f20"
+        env = dict(self.env, PLATFORMIO_CORE_DIR=os.path.join(self.home, name))
+        for encoding in ("cp437", "cp1252", "cp1251", "cp932", "cp65001"):
+            for args in (["status"], ["--python", os.path.join(self.home, name)]):
+                with self.subTest(encoding=encoding, args=args):
+                    env["PYTHONIOENCODING"] = encoding
+                    try:
+                        "".encode(encoding)
+                    except LookupError:
+                        continue  # cp65001 exists since Python 3.8, or on Windows
+                    result = subprocess.run(
+                        [sys.executable, SCRIPT] + args,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        env=env,
+                    )
+                    self.assertIn(result.returncode, (1, 3))
+                    output = (result.stdout + result.stderr).decode(encoding)
+                    shown = name.encode(encoding, "backslashreplace").decode(encoding)
+                    self.assertIn(shown, output)
+                    self.assertNotIn("Traceback", output)
+
     def test_path_with_letters_that_the_console_cannot_show(self):
         core_dir = os.path.join(self.home, "J\u00f6rg")
         for encoding, shown in (("utf-8", "J\u00f6rg"), ("ascii", "J\\xf6rg")):

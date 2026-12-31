@@ -218,6 +218,8 @@ def explain_exception(exc):
     error = explain(str(exc)) if isinstance(exc, OSError) else None
     if error is None or error.code == "internal":
         return InstallerError("internal", "%s: %s" % (type(exc).__name__, exc))
+    if error.code == "permission" and exc.filename:
+        error.message += " to %s" % exc.filename
     return error
 
 
@@ -349,9 +351,33 @@ def parse_args(argv):
 # Folders
 
 
-def get_core_dir():
-    path = os.environ.get("PLATFORMIO_CORE_DIR") or os.path.join("~", ".platformio")
-    return os.path.abspath(expand_home(path))
+def get_core_dir(create=False):
+    """Return the folder of Core, as Core itself finds it.
+
+    Many tools for Windows fail in a folder with special letters, as in the name of
+    a user. For them, an installation creates a folder in the root of the disk.
+    """
+    path = os.environ.get("PLATFORMIO_CORE_DIR")
+    if path:
+        return os.path.abspath(expand_home(path))
+    path = os.path.abspath(expand_home(os.path.join("~", ".platformio")))
+    if not IS_WINDOWS:
+        return path
+    short_path = get_short_core_dir(path)
+    penv_dir = get_penv_dir(path)
+    if (
+        create
+        and any(ord(letter) > 127 for letter in path)
+        and not os.path.lexists(penv_dir)  # never leave a present Core behind
+        and not os.path.lexists(penv_dir + ".old")
+    ):
+        with contextlib.suppress(OSError):  # it exists, or this user may not do it
+            os.mkdir(short_path)
+    return short_path if os.path.isdir(short_path) else path
+
+
+def get_short_core_dir(path):
+    return os.path.splitdrive(path)[0] + "\\.platformio"
 
 
 def expand_home(path):
@@ -509,9 +535,11 @@ def choose_python(wished):
 
 def is_same_python(first, second):
     # On Linux, all versions can live in one folder, /usr
-    return first["version"] == second["version"] and os.path.realpath(
-        first["base_prefix"]
-    ) == os.path.realpath(second["base_prefix"])
+    folders = {
+        os.path.normcase(os.path.realpath(info["base_prefix"]))
+        for info in (first, second)
+    }
+    return first["version"] == second["version"] and len(folders) == 1
 
 
 def hand_over(info, argv):
@@ -644,9 +672,40 @@ def make_ready(core_dir, args, argv):
         if args.command == "install" and is_as_wished(state, args, info):
             return state, ready_lines(state)
         replace_penv(core_dir, args, info, lock)
-    state = read_state(core_dir, start_core=True)
+        state = read_state(core_dir, start_core=True)
+        state["warning"] = check_launcher(state)
     pio = get_program(state["penv_dir"], "pio")
+    if state["warning"]:
+        say("warning: " + state["warning"], sys.stderr)
+        pio = subprocess.list2cmdline(state["command"])
     return state, [ready_line(state), "Run it with: " + pio]
+
+
+def check_launcher(state):
+    """Windows can block pio.exe, which pip creates without a signature.
+
+    Core works without it, so this is only a warning.
+    """
+    if not IS_WINDOWS:
+        return None
+    try:
+        subprocess.run(
+            [get_program(state["penv_dir"], "pio"), "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        pass  # slow, but not blocked
+    except OSError as exc:
+        LOG.write("pio.exe does not start: %s" % exc)
+        return "Windows does not start pio.exe (WinError %s). Core works with: %s" % (
+            getattr(exc, "winerror", None),
+            subprocess.list2cmdline(state["command"]),
+        )
+    return None
 
 
 def is_as_wished(state, args, info):
@@ -781,7 +840,7 @@ def replace_penv(core_dir, args, info, lock):
     is_first = not os.path.lexists(penv_dir)
     if not is_first:
         # When this fails, nothing has changed, and penv.old is only a leftover
-        rename(penv_dir, old_dir)
+        insist(os.rename, penv_dir, old_dir)
     try:
         say(
             "Creating the environment with Python %d.%d ..."
@@ -797,7 +856,7 @@ def replace_penv(core_dir, args, info, lock):
     except BaseException:  # also Ctrl+C
         if is_first:
             with no_interruption():
-                remove_tree(penv_dir)
+                insist(remove_tree, penv_dir)
         else:
             bring_back(penv_dir, old_dir)
         raise
@@ -809,8 +868,8 @@ def bring_back(penv_dir, old_dir):
         # First of all, mark the new environment as not finished
         with contextlib.suppress(OSError):
             os.remove(os.path.join(penv_dir, "state.json"))
-        remove_tree(penv_dir)
-        rename(old_dir, penv_dir)
+        insist(remove_tree, penv_dir)
+        insist(os.rename, old_dir, penv_dir)
 
 
 def remove_old(old_dir):
@@ -819,14 +878,20 @@ def remove_old(old_dir):
         remove_tree(old_dir)
 
 
-def rename(source, target):
-    # On Windows, antivirus programs hold files for a moment
-    for _ in range(10 if IS_WINDOWS else 0):
+def insist(change, folder, *args):
+    """Change a folder. On Windows, open files prevent it.
+
+    Antivirus programs hold files for a moment, so try it for some seconds.
+    """
+    for _ in range(10):
         try:
-            return os.rename(source, target)
-        except OSError:
+            return change(folder, *args)
+        except OSError as exc:
+            if not IS_WINDOWS:
+                raise
+            LOG.write("Cannot change %s: %s" % (folder, exc))
             time.sleep(0.5)
-    return os.rename(source, target)
+    raise InstallerError("in-use", "another program uses files in " + folder)
 
 
 def remove_tree(path):
@@ -864,7 +929,7 @@ def write_state_file(penv_dir, info):
 
 STOP_SIGNALS = [
     getattr(signal, name)
-    for name in ("SIGINT", "SIGTERM", "SIGHUP")
+    for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK")
     if hasattr(signal, name)
 ]
 
@@ -909,7 +974,8 @@ def create_penv(penv_dir, info, lock):
         # Debian and Ubuntu have ensurepip in a package of its own
         install_pip(penv_dir, info, lock)
     # Later, platforms install their packages with pip into this environment
-    with open(os.path.join(penv_dir, "pip.conf"), "w", encoding="utf-8") as fp:
+    name = "pip.ini" if IS_WINDOWS else "pip.conf"
+    with open(os.path.join(penv_dir, name), "w", encoding="utf-8") as fp:
         fp.write("[global]\nuser = no\n")
 
 
@@ -1165,7 +1231,8 @@ def main(argv):
     args = parse_args(argv)
     LOG = Log(args.verbose)
     stop_like_ctrl_c()
-    state, lines, exit_code = run_command(get_core_dir(), args, argv)
+    core_dir = get_core_dir(create=args.command != "status")
+    state, lines, exit_code = run_command(core_dir, args, argv)
     if args.json:
         lines = [json.dumps(state)]
     for line in lines:
