@@ -24,8 +24,7 @@ import unittest
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, TESTS_DIR)
 
-# pylint: disable=wrong-import-position
-from package_index import PackageIndex, create_core_wheel  # noqa: E402
+from package_index import PackageIndex, create_core_wheel
 
 REPO_DIR = os.path.dirname(TESTS_DIR)
 SCRIPT = os.path.join(REPO_DIR, "get-platformio.py")
@@ -66,7 +65,7 @@ def restore_ctrl_c():
     signal.signal(signal.SIGINT, signal.default_int_handler)
 
 
-def setUpModule():  # pylint: disable=invalid-name
+def setUpModule():
     reason = installer.why_unsuitable(RUNNING_PYTHON)
     if reason:
         raise unittest.SkipTest("the Python that runs the tests " + reason)

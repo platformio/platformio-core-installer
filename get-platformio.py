@@ -267,9 +267,7 @@ class Log:
         path = os.path.join(core_dir, ".cache", "installer.log")
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            self.file = open(  # pylint: disable=consider-using-with
-                path, "w", encoding="utf-8", errors="backslashreplace"
-            )
+            self.file = open(path, "w", encoding="utf-8", errors="backslashreplace")
         except OSError:
             return  # the installation is more important than its log
         self.path = path
@@ -772,6 +770,8 @@ def get_owner(path):
 def check_writable(core_dir):
     parent = core_dir
     while not os.path.exists(parent):
+        if os.path.dirname(parent) == parent:
+            raise InstallerError("permission", "there is no disk " + parent)
         parent = os.path.dirname(parent)
     penv_dir = get_penv_dir(core_dir)
     cache_dir = os.path.join(core_dir, ".cache")
@@ -804,7 +804,6 @@ def lock_core_dir(core_dir):
 
 
 def try_lock(lock):
-    # pylint: disable=import-outside-toplevel,import-error
     try:
         if IS_WINDOWS:
             import msvcrt
@@ -1184,7 +1183,7 @@ def run_command(core_dir, args, argv):
         return state, lines, EXIT_READY
     except KeyboardInterrupt:
         error = InstallerError("cancelled", "stopped by the user")
-    except Exception as exc:  # pylint: disable=broad-except
+    except Exception as exc:
         error = exc if isinstance(exc, InstallerError) else explain_exception(exc)
         if error.code == "internal" and args.command != "status":
             LOG.open(core_dir)
@@ -1231,7 +1230,7 @@ def issue_url(error, state):
 
 
 def main(argv):
-    global LOG  # pylint: disable=global-statement
+    global LOG
     args = parse_args(argv)
     LOG = Log(args.verbose)
     stop_like_ctrl_c()

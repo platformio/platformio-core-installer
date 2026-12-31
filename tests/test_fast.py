@@ -1363,6 +1363,22 @@ class WindowsTest(InstallerTestCase):
                 "D:\\.platformio",
             )
 
+    def test_disk_that_does_not_exist(self):
+        real, count = ntpath.dirname, []
+
+        def dirname(path):
+            count.append(path)
+            self.assertLess(len(count), 50, "endless loop")
+            return real(path)
+
+        with mock.patch.object(installer.os, "path", ntpath), mock.patch.object(
+            ntpath, "exists", return_value=False
+        ), mock.patch.object(ntpath, "dirname", dirname):
+            with self.assertRaises(installer.InstallerError) as context:
+                installer.check_writable("Z:\\pio\\core")
+        self.assertEqual(context.exception.code, "permission")
+        self.assertIn("Z:\\", context.exception.message)
+
     def test_the_same_python_in_other_letters(self):
         first = python_info(base_prefix="C:\\Python313")
         second = python_info(base_prefix="c:\\python313")

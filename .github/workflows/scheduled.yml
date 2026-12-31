@@ -90,7 +90,8 @@ jobs:
     steps: *steps
 
   complete-tests:
-    # Not after a release: its branch and master already had them
+    # Not after a release, because master already had them. Every change of this file
+    # also starts them.
     if: github.event.schedule != '23 5 * * 0,2-6' && github.ref_type == 'branch'
     uses: ./.github/workflows/ci.yml
     with:

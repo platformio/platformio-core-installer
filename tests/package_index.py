@@ -37,16 +37,16 @@ class PackageIndex:
         index = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):  # pylint: disable=invalid-name
+            def do_GET(self):
                 try:
                     index.answer(self)
                 except OSError:
                     pass  # the installer was stopped in the middle
 
-            def do_CONNECT(self):  # pylint: disable=invalid-name
+            def do_CONNECT(self):
                 self.send_error(502 if index.is_welcome(self) else 407)
 
-            def log_message(self, *_):  # pylint: disable=arguments-differ
+            def log_message(self, *_):
                 pass
 
         class Server(http.server.HTTPServer):
