@@ -5,6 +5,7 @@ Run them with: python -m unittest tests/test_fast.py
 
 import ast
 import contextlib
+import http.client
 import importlib.util
 import io
 import json
@@ -188,6 +189,14 @@ FAILURES = [
     ("blocked", "", "[WinError 4551] An Application Control policy has blocked this"),
     ("blocked", "", "[WinError 1260] blocked by group policy"),
     ("blocked", "", "[WinError 225] virus or potentially unwanted software"),
+    (
+        # pip connected again, so this is not about the network
+        "permission",
+        "",
+        RETRY % "ReadTimeoutError('one bad moment')"
+        + "ERROR: Could not install packages due to an OSError: [Errno 13] Permission "
+        "denied: '/home/anna/x'\n",
+    ),
     ("internal", "surprise", "first line\nERROR: surprise\n"),
 ]
 
@@ -462,6 +471,10 @@ class StatusTest(InstallerTestCase):
 
     def test_broken_without_the_package(self):
         shutil.rmtree(self.create_penv())
+        self.assertEqual(self.status()[1]["status"], "broken")
+
+    def test_broken_when_core_does_not_start(self):
+        self.create_penv(starts=False)
         self.assertEqual(self.status()[1]["status"], "broken")
 
     def test_broken_without_a_finished_installation(self):
@@ -1027,6 +1040,33 @@ class PipTest(InstallerTestCase):
                     installer.fetch("https://index.test/simple/pip/")
             self.assertEqual(context.exception.code, "proxy")
 
+    def assert_fetch_fails(self, url, code, part):
+        with self.assertRaises(installer.InstallerError) as context:
+            installer.fetch(url)
+        self.assertEqual(context.exception.code, code)
+        self.assertIn(part, context.exception.message)
+
+    def test_connection_lost_in_the_middle(self):
+        with mock.patch("urllib.request.OpenerDirector.open") as open_url:
+            response = open_url.return_value.__enter__.return_value
+            response.read.side_effect = http.client.IncompleteRead(b"abc", 997)
+            self.assert_fetch_fails("https://index.test/pip/", "network", "index.test")
+
+    def test_wrong_address_of_the_index(self):
+        for address in ("index.test/simple/pip/", "index.test:8080/simple/pip/"):
+            with self.subTest(address=address):
+                self.assert_fetch_fails(address, "package", address)
+
+    def test_certificate_that_cannot_be_read(self):
+        wrong = os.path.join(self.home, "wrong.pem")
+        with open(wrong, "w") as fp:
+            fp.write("no certificate")
+        for path in (wrong, os.path.join(self.home, "missing.pem")):
+            with self.subTest(path=path), mock.patch.dict(
+                os.environ, {"PIP_CERT": path}
+            ):
+                self.assert_fetch_fails("https://127.0.0.1:9/", "certificate", path)
+
     def test_development_version(self):
         self.assertEqual(installer.core_requirement(None), "platformio")
         self.assertEqual(installer.core_requirement("7.0.0"), "platformio==7.0.0")
@@ -1459,7 +1499,7 @@ class WindowsTest(InstallerTestCase):
         self.assertIn("/some/folder", error.message)
 
     def check_launcher(self, **kwargs):
-        state = installer.read_state(self.core_dir, start_core=False)
+        state = installer.read_state(self.core_dir)
         with mock.patch.object(installer.subprocess, "run", **kwargs) as run:
             warning = installer.check_launcher(state)
         return state, warning, run

@@ -554,10 +554,15 @@ class OldCoreSurvivesTest(ScenarioTestCase):
         os.mkdir(os.path.dirname(leftover))
         with open(leftover, "w"):
             pass
+        before = self.penv_id()
         code, state = self.run_script(
             "upgrade", patch="m.remove_old = lambda path: None"
         )
         self.assertEqual((code, state["core_version"]), (1, "1.0.0"), self.stderr)
+        error = "in-use" if IS_WINDOWS else "permission"
+        self.assertEqual(state["error"]["code"], error)
+        self.assertIn("penv.old", state["error"]["message"])
+        self.assertEqual(self.penv_id(), before)
         self.assertTrue(os.path.isfile(leftover))
         # Once the leftover can be deleted, everything works again
         self.assertEqual(self.install("upgrade")["core_version"], "2.0.0")
@@ -729,7 +734,13 @@ class KillTest(ScenarioTestCase):
             "    real(path)\n"
             "m.remove_tree = half"
         )
-        self.assert_next_run_repairs("2.0.0", "ready")
+        # A new Core that does not start once is still better than half of the old one
+        slow = "real = m.core_starts\nanswers = [False]\n"
+        slow += "m.core_starts = lambda path: answers.pop() if answers else real(path)"
+        self.env["PIP_INDEX_URL"] = "http://127.0.0.1:9/simple"
+        state = self.run_script(patch=slow)[1]
+        self.assertEqual(state["core_version"], "2.0.0", self.stderr)
+        self.assert_core("2.0.0")
 
     def test_while_the_old_core_comes_back(self):
         self.kill_in(

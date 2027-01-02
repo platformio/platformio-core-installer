@@ -29,6 +29,7 @@ import configparser
 import contextlib
 import hashlib
 import html
+import http.client
 import json
 import os
 import platform
@@ -202,14 +203,18 @@ def explain(text):
 
     index = find(r"Looking in indexes: ([^\s,]+)", "https://pypi.org/simple")
     index = urllib.parse.urlsplit(hide_logins(index)).netloc
-    for pattern, code, message in CAUSES:
-        if re.search(pattern, text):
-            message = message.format(
-                index=index,
-                host=find(r"host='([^']+)'", index),
-                package=find(r"satisfies the requirement (\S+)", "this package"),
-            )
-            return InstallerError(code, message)
+    # A warning can be about a problem that pip solved, so its errors count first. But
+    # when pip finds no version, the cause stands in the warnings.
+    errors = re.findall(r"(?m)^ERROR: (?!Could not find a|No matching).*", text)
+    for source in ("\n".join(errors), text):
+        for pattern, code, message in CAUSES:
+            if re.search(pattern, source):
+                message = message.format(
+                    index=index,
+                    host=find(r"host='([^']+)'", index),
+                    package=find(r"satisfies the requirement (\S+)", "this package"),
+                )
+                return InstallerError(code, message)
     lines = text.strip().splitlines() or ["no output"]
     return InstallerError("internal", re.sub(r"^ERROR: ", "", lines[-1]))
 
@@ -588,11 +593,10 @@ def is_finished(penv_dir):
         return False
 
 
-def read_state(core_dir, start_core):
+def read_state(core_dir):
     """Describe Core, with all fields of the JSON object.
 
-    The fast check imports the package. It does not see a missing dependency, so
-    start Core before a decision that depends on it.
+    Importing the package does not show a missing dependency, so also start Core.
     """
     penv_dir = get_penv_dir(core_dir)
     python_exe = get_program(penv_dir, "python")
@@ -616,7 +620,7 @@ def read_state(core_dir, start_core):
     if not is_finished(penv_dir):
         return state
     output = run_python(python_exe, "-c", STATE_CODE)
-    if output is None or (start_core and not core_starts(penv_dir)):
+    if output is None or not core_starts(penv_dir):
         return state
     try:
         versions = json.loads(output)
@@ -631,7 +635,7 @@ def read_state(core_dir, start_core):
 
 
 def show_status(core_dir):
-    state = read_state(core_dir, start_core=False)
+    state = read_state(core_dir)
     if state["status"] == "ready":
         pio = get_program(state["penv_dir"], "pio")
         return state, [ready_line(state), "Run it with: " + pio]
@@ -655,7 +659,7 @@ def make_ready(core_dir, args, argv):
         # Needs no suitable Python, so do it before the search for one
         with lock_core_dir(core_dir):
             recover(core_dir)
-    state = read_state(core_dir, start_core=True)
+    state = read_state(core_dir)
     nothing_wished = args.python is None and args.core_version is None
     if args.command == "install" and state["status"] == "ready" and nothing_wished:
         return state, ready_lines(state)
@@ -666,11 +670,11 @@ def make_ready(core_dir, args, argv):
     with lock_core_dir(core_dir) as lock:
         # Another installer could work while this one was waiting
         recover(core_dir)
-        state = read_state(core_dir, start_core=True)
+        state = read_state(core_dir)
         if args.command == "install" and is_as_wished(state, args, info):
             return state, ready_lines(state)
         replace_penv(core_dir, args, info, lock)
-        state = read_state(core_dir, start_core=True)
+        state = read_state(core_dir)
         state["warning"] = check_launcher(state)
     pio = get_program(state["penv_dir"], "pio")
     if state["warning"]:
@@ -827,7 +831,8 @@ def recover(core_dir):
     old_dir = penv_dir + ".old"
     if not os.path.lexists(old_dir):
         return
-    if is_finished(penv_dir) and core_starts(penv_dir):
+    # Without its state.json, penv.old can be half deleted: never go back to it
+    if is_finished(penv_dir) and (not is_finished(old_dir) or core_starts(penv_dir)):
         remove_old(old_dir)
     else:
         bring_back(penv_dir, old_dir)
@@ -838,7 +843,10 @@ def replace_penv(core_dir, args, info, lock):
     old_dir = penv_dir + ".old"
     is_first = not os.path.lexists(penv_dir)
     if not is_first:
-        # When this fails, nothing has changed, and penv.old is only a leftover
+        if os.path.lexists(old_dir):  # a leftover, for example with files of root
+            code = "in-use" if IS_WINDOWS else "permission"
+            raise InstallerError(code, "cannot delete " + old_dir)
+        # When this fails, nothing has changed
         insist(os.rename, penv_dir, old_dir)
     try:
         say(
@@ -874,6 +882,9 @@ def bring_back(penv_dir, old_dir):
 def remove_old(old_dir):
     # A failure is no error: the next run tries it again
     with no_interruption(), contextlib.suppress(OSError):
+        # First of all, mark it as not finished, but not through a link
+        if is_finished(old_dir) and not os.path.islink(old_dir):
+            os.remove(os.path.join(old_dir, "state.json"))
         remove_tree(old_dir)
 
 
@@ -1107,6 +1118,8 @@ def read_pip_option(name):
 def fetch(url):
     """Download a file with the proxy, the certificate and the login of pip"""
     parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https"):
+        raise InstallerError("package", "%s is not an address with https://" % url)
     address = parts._replace(netloc=parts.netloc.rpartition("@")[2])
     request = urllib.request.Request(
         address.geturl(), headers={"User-Agent": "get-platformio.py/" + VERSION}
@@ -1123,15 +1136,19 @@ def fetch(url):
         proxy = urllib.request.getproxies().get(address.scheme)
     if proxy and proxy.lower().startswith("socks"):
         raise explain("SOCKS")
-    try:
-        cert = read_pip_option("cert")
-        if cert:
+    cert = read_pip_option("cert")
+    if cert:
+        try:
             context = ssl.create_default_context(cafile=cert)
-            handlers.append(urllib.request.HTTPSHandler(context=context))
+        except OSError as exc:
+            message = "cannot read the certificate file %s: %s" % (cert, exc)
+            raise InstallerError("certificate", message) from exc
+        handlers.append(urllib.request.HTTPSHandler(context=context))
+    try:
         opener = urllib.request.build_opener(*handlers)
         with opener.open(request, timeout=30) as response:
             return response.read()
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         LOG.write("%s: %s" % (address.geturl(), exc))
         error = explain("Looking in indexes: %s\n%s" % (address.geturl(), exc))
         if error.code == "internal":
@@ -1189,7 +1206,7 @@ def run_command(core_dir, args, argv):
             LOG.open(core_dir)
         LOG.write(traceback.format_exc())
     with no_interruption():
-        state = read_state(core_dir, start_core=True)
+        state = read_state(core_dir)
         state["error"] = {
             "code": error.code,
             "message": error.message,
