@@ -43,5 +43,7 @@ The tests use temporary folders and never touch `~/.platformio`.
 2. `release/v2.x.y` goes into `master` with a pull request. The version in the file and
    `CHANGELOG.md` are ready there. `hotfix/*` starts from `master`.
 3. The maintainer sets the tag `v2.x.y` on `master` and merges back into `develop`.
-4. `release.yml` compares the tag with the version in the file and publishes the file and
-   its SHA-256. A published release never changes, and there are no pre-releases.
+4. `release.yml` compares the tag with the version in the file, looks for green tests of
+   this commit on `master`, and publishes the file and its SHA-256. When the tests are not
+   done yet, it fails: run it again after them. A published release never changes, and
+   there are no pre-releases.

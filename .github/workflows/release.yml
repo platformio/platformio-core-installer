@@ -15,6 +15,9 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # find the tests of this commit
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -39,6 +42,18 @@ jobs:
           fi
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
             echo "::error::the tag is not on master"
+            exit 1
+          fi
+      - name: Look for the green tests of this commit on master
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          runs=$(gh run list --workflow ci.yml --branch master --event push \
+            --commit "$GITHUB_SHA" --status success --json databaseId --jq length)
+          if [ "$runs" = 0 ]; then
+            echo "::error::no green tests on master; when they are done, run this job again"
             exit 1
           fi
       - name: Make the files
